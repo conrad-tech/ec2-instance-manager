@@ -119,6 +119,9 @@ pub struct Features {
     pub custom_alerts: CustomAlertsFeature,
     /// Scripts -> Cassandra Cert: who may see it, and its tunables.
     pub cassandra_cert: CassandraCertFeature,
+    /// Scripts -> On-Call -> Agent Remediation: who may run it, and its
+    /// tunables.
+    pub agent_remediation: AgentRemediationFeature,
     /// Inventory resource sub-tabs: which target groups have their health
     /// fetched first. A preference, not a gate.
     pub resources: ResourcesFeature,
@@ -591,6 +594,71 @@ impl CassandraCertFeature {
         let required = self.restart_stable_secs.max(1);
         let ceiling = self.restart_ceiling_secs.max(required + 30);
         (required, ceiling)
+    }
+}
+
+/// The `agent_remediation` section of `assets/features.json`.
+///
+/// Gates Scripts -> On-Call -> Agent Remediation, which stops, uninstalls and
+/// reinstalls the CrowdStrike and Qualys agents on the selected instances.
+/// Both keys are required and `"*"` is **not** honoured: this changes live
+/// hosts, so a stray wildcard must not arm it. Ships closed.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct AgentRemediationFeature {
+    /// Master switch. Shipped false.
+    pub enabled: bool,
+    /// OS usernames who may use it (case-insensitive, trimmed). Shipped empty.
+    pub allowed_users: Vec<String>,
+    /// Absolute directory on each target host for the run's log and summary
+    /// JSON. Empty or relative falls back to `/home/ec2-user/logs`.
+    pub host_log_dir: String,
+    /// Seconds one host's remediation may run. 0 uses the default (900);
+    /// anything under 30 is raised to 30.
+    pub ssm_timeout_secs: u64,
+    /// Seconds between status checks of the SSM command. 0 uses the default
+    /// (10); anything under 2 is raised to 2.
+    pub poll_secs: u64,
+}
+
+impl AgentRemediationFeature {
+    /// True when `user` may use the feature: switched on **and** named.
+    pub fn is_allowed_user(&self, user: &str) -> bool {
+        self.enabled && names_user(&self.allowed_users, user)
+    }
+
+    /// True when `user` is named on the list, whether or not the feature is
+    /// enabled. Decides who reads its log lines; see [`names_user`].
+    pub fn is_listed_user(&self, user: &str) -> bool {
+        names_user(&self.allowed_users, user)
+    }
+
+    /// The host log directory, never empty and always absolute.
+    pub fn resolved_host_log_dir(&self) -> String {
+        let d = self.host_log_dir.trim().trim_end_matches('/');
+        if d.starts_with('/') && d.len() > 1 {
+            d.to_string()
+        } else {
+            "/home/ec2-user/logs".to_string()
+        }
+    }
+
+    /// One host's SSM timeout in seconds: default 900, floor 30.
+    pub fn resolved_ssm_timeout_secs(&self) -> u64 {
+        if self.ssm_timeout_secs == 0 {
+            900
+        } else {
+            self.ssm_timeout_secs.max(30)
+        }
+    }
+
+    /// Status-check interval in seconds: default 10, floor 2.
+    pub fn resolved_poll_secs(&self) -> u64 {
+        if self.poll_secs == 0 {
+            10
+        } else {
+            self.poll_secs.max(2)
+        }
     }
 }
 
@@ -1841,6 +1909,10 @@ impl Default for Features {
             // both required by the gate, so an unparseable features.json
             // cannot arm a cluster-wide restart.
             cassandra_cert: CassandraCertFeature::default(),
+            // Hand-written Default: `enabled` false and an empty allow-list,
+            // both required by the gate, so an unparseable features.json
+            // cannot arm a reinstall of the security agents.
+            agent_remediation: AgentRemediationFeature::default(),
             // Derived Default: an empty priority list, which prioritises
             // nothing. This one is not a gate, so there is no fail-closed
             // state to reach — an unreadable features.json simply fetches in
@@ -2010,6 +2082,12 @@ impl Features {
     /// the name, hidden rather than greyed out, like the power entries.
     pub fn cassandra_cert_enabled_for(&self, user: &str) -> bool {
         self.cassandra_cert.enabled && self.cassandra_cert.is_allowed_user(user)
+    }
+
+    /// Whether Scripts -> On-Call -> Agent Remediation is offered to `user`:
+    /// the flag AND the name, `"*"` not honoured, hidden rather than greyed.
+    pub fn agent_remediation_enabled_for(&self, user: &str) -> bool {
+        self.agent_remediation.is_allowed_user(user)
     }
 
     /// True when `name` is on the protected never-delete list (case- and
@@ -2483,6 +2561,80 @@ mod tests {
         assert!(!f.cassandra_cert.enabled);
         assert!(f.cassandra_cert.allowed_users.is_empty());
         assert!(!f.cassandra_cert_enabled_for("any.user"));
+    }
+
+    #[test]
+    fn agent_remediation_defaults_closed() {
+        let f = Features::default();
+        assert!(!f.agent_remediation.enabled);
+        assert!(f.agent_remediation.allowed_users.is_empty());
+        assert!(!f.agent_remediation_enabled_for("any.user"));
+        let missing: Features = serde_json::from_str("{}").unwrap();
+        assert!(!missing.agent_remediation_enabled_for("any.user"));
+    }
+
+    #[test]
+    fn agent_remediation_needs_the_flag_and_the_name() {
+        let named_only: Features = serde_json::from_str(
+            r#"{"agent_remediation":{"enabled":false,"allowed_users":["john"]}}"#,
+        )
+        .unwrap();
+        assert!(!named_only.agent_remediation_enabled_for("john"), "name alone is not enough");
+        let on_only: Features = serde_json::from_str(
+            r#"{"agent_remediation":{"enabled":true,"allowed_users":[]}}"#,
+        )
+        .unwrap();
+        assert!(!on_only.agent_remediation_enabled_for("john"), "the flag alone is not enough");
+        let both: Features = serde_json::from_str(
+            r#"{"agent_remediation":{"enabled":true,"allowed_users":["John"]}}"#,
+        )
+        .unwrap();
+        assert!(both.agent_remediation_enabled_for("john"), "case-insensitive");
+        assert!(!both.agent_remediation_enabled_for("rick"));
+        assert!(!both.agent_remediation_enabled_for(""), "an unknown user is on no list");
+    }
+
+    #[test]
+    fn agent_remediation_does_not_honour_a_wildcard() {
+        // It reinstalls security agents on live hosts: a stray "*" must not
+        // hand that to everyone, nor open its log lines.
+        let everyone: Features = serde_json::from_str(
+            r#"{"agent_remediation":{"enabled":true,"allowed_users":["*"]}}"#,
+        )
+        .unwrap();
+        assert!(!everyone.agent_remediation_enabled_for("anyone"));
+        assert!(!everyone.agent_remediation.is_listed_user("anyone"));
+    }
+
+    #[test]
+    fn agent_remediation_lists_a_named_user_even_when_off() {
+        // Decides who reads its log lines: the person it is for must still
+        // see the "switched off" line.
+        let f: Features = serde_json::from_str(
+            r#"{"agent_remediation":{"enabled":false,"allowed_users":["john"]}}"#,
+        )
+        .unwrap();
+        assert!(f.agent_remediation.is_listed_user("john"));
+        assert!(!f.agent_remediation.is_listed_user("rick"));
+    }
+
+    #[test]
+    fn agent_remediation_tunables_resolve_to_safe_values() {
+        let d = AgentRemediationFeature::default();
+        assert_eq!(d.resolved_host_log_dir(), "/home/ec2-user/logs");
+        assert_eq!(d.resolved_ssm_timeout_secs(), 900);
+        assert_eq!(d.resolved_poll_secs(), 10);
+        let f = AgentRemediationFeature {
+            host_log_dir: "/opt/logs/".into(),
+            ssm_timeout_secs: 5,
+            poll_secs: 1,
+            ..Default::default()
+        };
+        assert_eq!(f.resolved_host_log_dir(), "/opt/logs");
+        assert_eq!(f.resolved_ssm_timeout_secs(), 30, "floored");
+        assert_eq!(f.resolved_poll_secs(), 2, "floored");
+        let relative = AgentRemediationFeature { host_log_dir: "logs".into(), ..Default::default() };
+        assert_eq!(relative.resolved_host_log_dir(), "/home/ec2-user/logs");
     }
 
     #[test]

@@ -129,6 +129,10 @@ pub struct AppConfig {
     /// somewhere other than the machine's own. Read-only, always — see
     /// `crate::forwards`.
     pub forwards_hosts_file: Option<String>,
+    /// The person login (`firstname.lastname`) the Fix Missing Agent Info
+    /// dialog was last asked to remember for its bastion logins. Preferred
+    /// over every other source by [`AppConfig::person_login`].
+    pub ansible_login: Option<String>,
     /// Turns off the syntax colours and indent guides the terminal adds
     /// to a file shown with vim / nano / cat. Off-switch so the default
     /// (colours on) needs no stored key.
@@ -237,6 +241,7 @@ impl Default for AppConfig {
             ssh_pem_instance: BTreeMap::new(),
             vscode_pem_suppressed: BTreeMap::new(),
             forwards_hosts_file: None,
+            ansible_login: None,
             terminal_syntax_off: false,
             disabled_forwards: BTreeMap::new(),
             user_forwards: BTreeMap::new(),
@@ -471,6 +476,45 @@ impl AppConfig {
             .map(|u| u.trim().to_string())
             .filter(|u| !u.is_empty())
             .unwrap_or_else(|| "ec2-user".to_string())
+    }
+
+    /// The login for an environment's bastion when it is a person's own
+    /// (`firstname.lastname`), for runs that log in to a bastion as the
+    /// person rather than as `ec2-user`.
+    ///
+    /// Tried in order: the login the person asked to be remembered
+    /// ([`Self::ansible_login`]), this environment's saved login, the account's, then the
+    /// most common person login saved anywhere (ties go to the alphabetically
+    /// first), because a person is the same person in every environment and an
+    /// environment nobody has configured yet should not fall back to
+    /// `ec2-user` while its neighbour shows their name. A saved `ec2-user` is
+    /// never returned: it is the instances' own account, not a person's.
+    pub fn person_login(&self, profile_id: &str, env: &str) -> Option<String> {
+        fn person(u: &str) -> Option<String> {
+            let u = u.trim();
+            (u.contains('.')
+                && u.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+            .then(|| u.to_string())
+        }
+        self.ansible_login
+            .as_deref()
+            .and_then(person)
+            .or_else(|| {
+                self.ssh_user_default
+                    .get(&Self::vscode_key(profile_id, env))
+                    .and_then(|u| person(u))
+            })
+            .or_else(|| self.ssh_user_default.get(profile_id).and_then(|u| person(u)))
+            .or_else(|| {
+                let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+                for u in self.ssh_user_default.values().filter_map(|u| person(u)) {
+                    *counts.entry(u).or_default() += 1;
+                }
+                counts
+                    .into_iter()
+                    .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+                    .map(|(u, _)| u)
+            })
     }
 
     /// The pem saved for **this environment only** — no per-instance
@@ -1417,6 +1461,9 @@ impl AppConfig {
                 "terminal_syntax_off" => {
                     cfg.terminal_syntax_off = value == "1";
                 }
+                "ansible_login" => {
+                    cfg.ansible_login = Some(value.trim().to_string()).filter(|u| !u.is_empty());
+                }
                 "forwards_hosts_file" => {
                     cfg.forwards_hosts_file = if value.is_empty() {
                         None
@@ -1517,6 +1564,9 @@ impl AppConfig {
         }
         if let Some(ref p) = self.forwards_hosts_file {
             lines.push(format!("forwards_hosts_file={p}"));
+        }
+        if let Some(u) = self.ansible_login.as_deref().filter(|u| !u.is_empty()) {
+            lines.push(format!("ansible_login={u}"));
         }
         for (key, reason) in &self.tunnel_dismissed {
             if !reason.is_empty() {
@@ -1920,6 +1970,40 @@ fn parse_port_forward_preset(raw: &str) -> Option<PortForwardPreset> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_remembered_login_wins_and_round_trips() {
+        let mut cfg = AppConfig::default();
+        cfg.ssh_user_default.insert(AppConfig::vscode_key("acct", "CI"), "old.person".to_string());
+        cfg.ansible_login = Some("new.person".to_string());
+        assert_eq!(cfg.person_login("acct", "CI").as_deref(), Some("new.person"));
+        assert_eq!(cfg.person_login("acct2", "SRCT").as_deref(), Some("new.person"));
+        let back = AppConfig::parse(&cfg.to_text());
+        assert_eq!(back.ansible_login.as_deref(), Some("new.person"));
+        // A remembered ec2-user is not a person and is ignored.
+        cfg.ansible_login = Some("ec2-user".to_string());
+        assert_eq!(cfg.person_login("acct", "CI").as_deref(), Some("old.person"));
+    }
+
+    #[test]
+    fn a_persons_login_carries_to_environments_nobody_configured() {
+        let mut cfg = AppConfig::default();
+        // One environment has the person's login saved; another only ec2-user.
+        cfg.ssh_user_default.insert(AppConfig::vscode_key("acct", "CI"), "brandon.conrad".to_string());
+        cfg.ssh_user_default.insert(AppConfig::vscode_key("acct2", "SRCT"), "ec2-user".to_string());
+        assert_eq!(cfg.person_login("acct", "CI").as_deref(), Some("brandon.conrad"));
+        assert_eq!(
+            cfg.person_login("acct2", "SRCT").as_deref(),
+            Some("brandon.conrad"),
+            "an unconfigured environment uses the person login, not ec2-user"
+        );
+        // Nobody saved: no person login to offer.
+        assert_eq!(AppConfig::default().person_login("acct", "CI"), None);
+        // Most common wins; ties go to the alphabetically first.
+        cfg.ssh_user_default.insert("a.b.X".to_string(), "zed.last".to_string());
+        cfg.ssh_user_default.insert("a.b.Y".to_string(), "zed.last".to_string());
+        assert_eq!(cfg.person_login("other", "ENV").as_deref(), Some("zed.last"));
+    }
 
     #[test]
     fn a_cassandra_schedule_persists_per_environment_and_clears() {

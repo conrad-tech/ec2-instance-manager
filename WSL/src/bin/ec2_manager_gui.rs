@@ -548,6 +548,12 @@ mod gui {
         /// source so only the people named on `disk_grow.allowed_users` read
         /// which boxes were grown.
         DiskGrow,
+        /// Scripts -> On-Call -> Agent Remediation: every host's progress,
+        /// the remote script's own log lines, and the startup line about
+        /// whether the feature came up. Its own source so only the people
+        /// named on `agent_remediation.allowed_users` read which hosts had
+        /// their security agents reinstalled.
+        AgentRemediation,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -582,6 +588,7 @@ mod gui {
         cassandra: bool,
         custom_alerts: bool,
         disk_grow: bool,
+        agent_remediation: bool,
     }
 
     impl OnCallFilters {
@@ -599,6 +606,7 @@ mod gui {
                 || self.cassandra
                 || self.custom_alerts
                 || self.disk_grow
+                || self.agent_remediation
         }
 
         fn includes(self, source: LogSource) -> bool {
@@ -617,6 +625,7 @@ mod gui {
                 LogSource::Cassandra => self.cassandra,
                 LogSource::CustomAlerts => self.custom_alerts,
                 LogSource::DiskGrow => self.disk_grow,
+                LogSource::AgentRemediation => self.agent_remediation,
                 LogSource::App => false,
             }
         }
@@ -663,6 +672,9 @@ mod gui {
             if self.disk_grow {
                 picked.push("Disk Utilization");
             }
+            if self.agent_remediation {
+                picked.push("Missing Agent Info");
+            }
             if picked.is_empty() {
                 // Renamed from "On-Call" when Jira and Alerts joined it: a
                 // dropdown that narrows to a Jira ticket is not an on-call
@@ -708,6 +720,7 @@ mod gui {
         cassandra: bool,
         custom_alerts: bool,
         disk_grow: bool,
+        agent_remediation: bool,
     }
 
     impl LogVisibility {
@@ -741,6 +754,9 @@ mod gui {
                 // Named on the list, `"*"` not honoured, `enabled` not
                 // consulted: the same rule as the watchers above.
                 disk_grow: features.disk_grow.is_listed_user(user),
+                // Named on the list, `"*"` not honoured, `enabled` not
+                // consulted: the same rule as the watchers above.
+                agent_remediation: features.agent_remediation.is_listed_user(user),
             }
         }
 
@@ -760,6 +776,7 @@ mod gui {
                 LogSource::Cassandra => self.cassandra,
                 LogSource::CustomAlerts => self.custom_alerts,
                 LogSource::DiskGrow => self.disk_grow,
+                LogSource::AgentRemediation => self.agent_remediation,
             }
         }
 
@@ -778,6 +795,7 @@ mod gui {
                 || self.cassandra
                 || self.custom_alerts
                 || self.disk_grow
+                || self.agent_remediation
         }
     }
 
@@ -848,6 +866,8 @@ mod gui {
 
     enum ProcEvent {
         Output { tab_id: u64, bytes: Vec<u8> },
+        /// Agent Remediation: a log line, a host's progress, or its verdict.
+        AgentRemediation(AgentRemEvent),
         /// A Scripts-menu volume upgrade moved: its toolbar line.
         DiskScriptStatus { key: String, text: String, state: ScriptState },
         Exited { tab_id: u64, code: i32 },
@@ -1929,6 +1949,10 @@ mod gui {
         env_label: String,
         id: String,
         name: String,
+        /// The private DNS name (what the ansible inventories call the host).
+        dns: String,
+        /// The `ApplicationName` tag (what the ansible inventories group on).
+        application: String,
     }
 
     impl DiskScriptCandidate {
@@ -2016,6 +2040,740 @@ mod gui {
         report: String,
         rx: Option<Receiver<DiskScriptEvent>>,
         error: Option<String>,
+    }
+
+    /// One host row in the Scripts -> On-Call -> Agent Remediation dialog: an
+    /// account/environment filter and a search box that narrows to one
+    /// running instance.
+    #[derive(Clone, Default)]
+    struct AgentRemHost {
+        /// The account filter; both empty means any account.
+        env_profile_id: String,
+        env_name: String,
+        /// Instance id or name, as typed.
+        query: String,
+        /// An explicit pick when several instances match: (profile, id).
+        picked: Option<(String, String)>,
+        /// `ApplicationName: <app>` chosen instead of an instance, as
+        /// (profile, environment as tagged or empty, application): the
+        /// Ansible deploys then run on every host in that group.
+        app_pick: Option<(String, String, String)>,
+    }
+
+    /// An `ApplicationName: <app>` choice a host row can offer: one per
+    /// distinct (account, environment, application) among its matches.
+    #[derive(Clone, Debug, PartialEq)]
+    struct AppSel {
+        profile_id: String,
+        env: Option<String>,
+        env_label: String,
+        app: String,
+    }
+
+    /// The `ApplicationName` choices the instances a row matched offer, by
+    /// application then environment. Empty when nothing matched or none of
+    /// the matches carries the tag.
+    fn agent_rem_app_options(matches: &[DiskScriptCandidate]) -> Vec<AppSel> {
+        let mut out: Vec<AppSel> = Vec::new();
+        for c in matches {
+            let app = c.application.trim();
+            if app.is_empty() {
+                continue;
+            }
+            let dup = out.iter().any(|o| {
+                o.profile_id == c.profile_id
+                    && o.app == app
+                    && o.env.as_deref().unwrap_or("").eq_ignore_ascii_case(c.env.as_deref().unwrap_or(""))
+            });
+            if !dup {
+                out.push(AppSel {
+                    profile_id: c.profile_id.clone(),
+                    env: c.env.clone(),
+                    env_label: c.env_label.clone(),
+                    app: app.to_string(),
+                });
+            }
+        }
+        out.sort_by(|a, b| {
+            a.app
+                .to_ascii_lowercase()
+                .cmp(&b.app.to_ascii_lowercase())
+                .then_with(|| a.env_label.cmp(&b.env_label))
+        });
+        out
+    }
+    #[derive(Clone, Debug, PartialEq)]
+    enum AgentRemState {
+        Running(String),
+        Succeeded(String),
+        Failed(String),
+    }
+
+    #[derive(Clone, Debug)]
+    struct AgentRemResult {
+        instance_id: String,
+        /// `i-0abc - DEV1  name`.
+        label: String,
+        state: AgentRemState,
+    }
+
+    /// Key of the node-exporter row in the report: it is not an instance.
+    const AGENT_REM_NODE_KEY: &str = "ansible:node_exporter";
+
+    /// Key of the filebeat row in the report.
+    const AGENT_REM_FILEBEAT_KEY: &str = "ansible:filebeat";
+
+    /// Key of the row for any other playbook, from the Ansible Deploy dialog.
+    const AGENT_REM_PLAYBOOK_KEY: &str = "ansible:playbook";
+
+    /// The report row key and display name for an ansible playbook.
+    fn agent_rem_playbook_row(playbook: &str) -> (&'static str, String) {
+        if playbook == ec2_manager::ansible_deploy::FILEBEAT_PLAYBOOK {
+            (AGENT_REM_FILEBEAT_KEY, "Filebeat".to_string())
+        } else if playbook == ec2_manager::ansible_deploy::NODE_EXPORTER_PLAYBOOK {
+            (AGENT_REM_NODE_KEY, "Node Exporter".to_string())
+        } else {
+            (AGENT_REM_PLAYBOOK_KEY, playbook.to_string())
+        }
+    }
+
+    /// How often the bastion terminal is read for the result of a deploy.
+    const AGENT_REM_NODE_POLL: Duration = Duration::from_secs(2);
+
+    /// The most a node-exporter deploy waits for its result marker.
+    const AGENT_REM_NODE_CAP: Duration = Duration::from_secs(60 * 60);
+
+    /// The Ansible part of the dialog (Node Exporter and Filebeat): which
+    /// bastion to log in to, who as, and what to deploy to. Run from the
+    /// bastion with the CatalystDevOps playbooks, in a visible terminal tab.
+    struct AgentRemNodeForm {
+        /// The Deploy Node Exporter tick.
+        enabled: bool,
+        /// The Deploy Filebeat tick.
+        filebeat: bool,
+        /// Environment whose bastion is used and whose inventory is read.
+        env_profile_id: String,
+        env_name: String,
+        bastion_id: String,
+        bastion_label: String,
+        /// Bastion login. Follows the saved login for the environment until
+        /// typed over; `ec2-user` when nothing is saved.
+        login_user: String,
+        login_user_edited: bool,
+        /// Remember the username above for next time, on Run.
+        save_login: bool,
+        /// The `ansible` directory of the checkout on the bastion.
+        ansible_dir: String,
+        ansible_dir_edited: bool,
+        /// Private key for the targets, on the bastion.
+        key_path: String,
+        key_edited: bool,
+        /// Ansible vault password. Typed per run, never stored or logged.
+        vault_password: String,
+        target_kind: ec2_manager::ansible_deploy::TargetKind,
+        /// Instance ids or ApplicationName values, as typed.
+        targets: String,
+        /// Optional inventory path relative to the ansible directory. Blank
+        /// finds it on the bastion by the environment's `MMODAL_ENV`.
+        inventory: String,
+    }
+
+    impl AgentRemNodeForm {
+        fn new() -> Self {
+            Self {
+                enabled: false,
+                filebeat: false,
+                env_profile_id: String::new(),
+                env_name: String::new(),
+                bastion_id: String::new(),
+                bastion_label: String::new(),
+                login_user: String::new(),
+                login_user_edited: false,
+                save_login: false,
+                ansible_dir: String::new(),
+                ansible_dir_edited: false,
+                key_path: String::new(),
+                key_edited: false,
+                vault_password: String::new(),
+                target_kind: ec2_manager::ansible_deploy::TargetKind::InstanceId,
+                targets: String::new(),
+                inventory: String::new(),
+            }
+        }
+
+        /// Either ansible deploy is ticked, so the form is in play.
+        fn any(&self) -> bool {
+            self.enabled || self.filebeat
+        }
+    }
+
+    /// What a node-exporter deploy is aimed at, resolved from the box.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    struct NodeTargets {
+        /// `ApplicationName` groups, for `-e host=`.
+        groups: Vec<String>,
+        /// Inventory hostnames for `--limit`, plus the whole groups when the
+        /// run mixes both. Empty runs every host in the groups.
+        limit: Vec<String>,
+        /// How many individual instances are named.
+        hosts: usize,
+        /// Groups chosen as a whole (`ApplicationName: <app>`).
+        whole: Vec<String>,
+    }
+
+    /// What the dialog knows about one instance, for resolving targets.
+    struct NodeInstanceInfo {
+        private_dns: Option<String>,
+        application: Option<String>,
+        env: Option<String>,
+    }
+
+    /// Instance ids or names split on commas and whitespace.
+    fn split_target_tokens(text: &str) -> Vec<String> {
+        text.split(|c: char| c == ',' || c.is_whitespace())
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Turn the target box into `-e host=` groups and `--limit` hostnames.
+    ///
+    /// **Instance ID** (the default): each id is looked up in the loaded
+    /// inventory. The playbook's `host` is the instance's `ApplicationName`
+    /// tag (that is what the dynamic inventory groups on), and `--limit` is
+    /// its private DNS name (that is what the inventory calls it). A blank
+    /// box uses `fallback_ids`, the hosts chosen above. An instance that is
+    /// not in the bastion's environment is refused: that inventory would not
+    /// contain it and ansible would match nothing.
+    ///
+    /// **ApplicationName**: the names go straight to `-e host=` with no
+    /// limit, so every host in the group is deployed to.
+    #[cfg(test)]
+    fn node_exporter_targets(
+        kind: ec2_manager::ansible_deploy::TargetKind,
+        text: &str,
+        fallback_ids: &[String],
+        env_name: &str,
+        lookup: &dyn Fn(&str) -> Option<NodeInstanceInfo>,
+    ) -> std::result::Result<NodeTargets, String> {
+        node_exporter_targets_with_apps(kind, text, fallback_ids, &[], env_name, lookup)
+    }
+
+    /// As [`node_exporter_targets`], plus `app_groups`: whole groups chosen
+    /// as `ApplicationName: <app>`. With only groups there is no limit; with
+    /// groups and named hosts the limit is the hosts' DNS names plus the
+    /// groups (a limit is a union), so the named hosts and every host in
+    /// those groups are covered and nothing else.
+    fn node_exporter_targets_with_apps(
+        kind: ec2_manager::ansible_deploy::TargetKind,
+        text: &str,
+        fallback_ids: &[String],
+        app_groups: &[String],
+        env_name: &str,
+        lookup: &dyn Fn(&str) -> Option<NodeInstanceInfo>,
+    ) -> std::result::Result<NodeTargets, String> {
+        use ec2_manager::ansible_deploy::TargetKind;
+        let tokens = split_target_tokens(text);
+        let mut out = NodeTargets::default();
+        let push_unique = |list: &mut Vec<String>, v: String| {
+            if !list.contains(&v) {
+                list.push(v);
+            }
+        };
+        match kind {
+            TargetKind::ApplicationName => {
+                if tokens.is_empty() {
+                    return Err("Enter one or more ApplicationName values.".to_string());
+                }
+                for t in tokens {
+                    push_unique(&mut out.groups, t.clone());
+                    push_unique(&mut out.whole, t);
+                }
+            }
+            TargetKind::InstanceId => {
+                let ids = if tokens.is_empty() { fallback_ids.to_vec() } else { tokens };
+                if ids.is_empty() && app_groups.is_empty() {
+                    return Err("Enter instance ids, or choose hosts above.".to_string());
+                }
+                let mut problems: Vec<String> = Vec::new();
+                for id in &ids {
+                    let Some(info) = lookup(id) else {
+                        problems.push(format!("{id}: not in the loaded inventory"));
+                        continue;
+                    };
+                    match info
+                        .private_dns
+                        .as_deref()
+                        .map(|d| d.trim().trim_end_matches('.'))
+                        .filter(|d| !d.is_empty())
+                    {
+                        Some(d) => push_unique(&mut out.limit, d.to_string()),
+                        None => problems.push(format!("{id}: no private DNS name")),
+                    }
+                    match info.application.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+                        Some(a) => push_unique(&mut out.groups, a.to_string()),
+                        None => problems.push(format!("{id}: no ApplicationName tag")),
+                    }
+                    if let Some(e) = info.env.as_deref().filter(|e| !e.trim().is_empty()) {
+                        if !env_name.is_empty() && !e.trim().eq_ignore_ascii_case(env_name.trim()) {
+                            problems.push(format!("{id}: is in environment {e}, not {env_name}"));
+                        }
+                    }
+                }
+                if !problems.is_empty() {
+                    return Err(problems.join("; "));
+                }
+                out.hosts = out.limit.len();
+                for a in app_groups {
+                    push_unique(&mut out.groups, a.clone());
+                    push_unique(&mut out.whole, a.clone());
+                    if !out.limit.is_empty() {
+                        push_unique(&mut out.limit, a.clone());
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// An in-flight ansible session on a bastion terminal: one login, one or
+    /// more playbook runs, each read back by its own markers.
+    struct AgentRemNodeRun {
+        /// The dialog run this belongs to.
+        run_id: u64,
+        tab_id: u64,
+        jobs: Vec<AgentRemNodeJob>,
+        started: Instant,
+        last_poll: Instant,
+        /// Strings that must never reach the log: the password and its
+        /// base64 form (which is what is typed into the terminal).
+        secrets: Vec<String>,
+        bastion_label: String,
+        /// `--check --diff`: nothing was changed.
+        check: bool,
+        /// The tab was open at least once, so a later absence means it was
+        /// closed rather than not yet open.
+        seen: bool,
+    }
+
+    /// One playbook run within an [`AgentRemNodeRun`].
+    struct AgentRemNodeJob {
+        /// The report row it fills in.
+        key: &'static str,
+        name: String,
+        nonce: String,
+        done: bool,
+    }
+
+    /// What Run hands to the node-exporter starter: the validated request and
+    /// where to run it.
+    struct AgentRemNodePlan {
+        /// One request per ticked playbook; they share everything but the
+        /// playbook name.
+        requests: Vec<ec2_manager::ansible_deploy::DeployRequest>,
+        env_profile_id: String,
+        bastion_id: String,
+        /// The bastion's name for display, or its id when it has none.
+        bastion_label: String,
+        /// `3 host(s) in cassandra`, for the log and the report.
+        targets_desc: String,
+    }
+
+    /// Modal state for Scripts -> On-Call -> Fix Missing Agent Info.
+    struct AgentRemDialog {
+        hosts: Vec<AgentRemHost>,
+        /// The agent ticks. Nothing is ticked at first: what to fix is a
+        /// choice, not a default.
+        agents: ec2_manager::agent_remediation::AgentSet,
+        node: AgentRemNodeForm,
+        /// Agents: run the host script with `--dry-run`. Node exporter: run
+        /// the playbook with `--check --diff`. Either way nothing changes.
+        dry_run: bool,
+        /// The separate tick a real run needs. It stays ticked while the run
+        /// is in progress, so the dialog shows what is running, and is spent
+        /// when the run finishes.
+        confirm: bool,
+        /// Whether the last frame saw a run in progress, to spot it ending.
+        was_busy: bool,
+        /// Which run the results belong to; events from any other are
+        /// logged but never touch the dialog.
+        run_id: u64,
+        results: Vec<AgentRemResult>,
+        error: Option<String>,
+        /// The Scripts -> On-Call -> Ansible Deploy mode of this dialog: no
+        /// agent reinstalls, no Node Exporter/Filebeat boxes, and the
+        /// playbook is whatever is typed in `playbook`.
+        ansible_only: bool,
+        /// The playbook file name in the ansible directory (Ansible Deploy).
+        playbook: String,
+    }
+
+    impl AgentRemDialog {
+        fn new() -> Self {
+            Self {
+                hosts: vec![AgentRemHost::default()],
+                agents: ec2_manager::agent_remediation::AgentSet::default(),
+                node: AgentRemNodeForm::new(),
+                dry_run: false,
+                confirm: false,
+                was_busy: false,
+                run_id: 0,
+                results: Vec::new(),
+                error: None,
+                ansible_only: false,
+                playbook: String::new(),
+            }
+        }
+
+        /// The Ansible Deploy flavour: the same dialog around one typed playbook.
+        fn new_ansible_only() -> Self {
+            Self { ansible_only: true, ..Self::new() }
+        }
+
+        fn busy(&self) -> bool {
+            self.results
+                .iter()
+                .any(|r| matches!(r.state, AgentRemState::Running(_)))
+        }
+    }
+
+    /// What an Agent Remediation worker tells the app. Sent through
+    /// `proc_tx`, not a channel the dialog owns, so a host's log lines are
+    /// written whether or not the dialog is still open.
+    enum AgentRemEvent {
+        Line { level: LogLevel, text: String },
+        Progress { run_id: u64, instance_id: String, text: String },
+        Done { run_id: u64, instance_id: String, ok: bool, text: String },
+    }
+
+    /// The running instances a host row can narrow to. A typed id that equals
+    /// one exactly matches only that id; otherwise the id, name, private DNS
+    /// name and `ApplicationName` are case-insensitive substrings. With no
+    /// text, a row matches nothing until an account is chosen, then every
+    /// running instance in it. Stable order: name, id, environment.
+    fn agent_rem_matches(
+        all: &[DiskScriptCandidate],
+        env: Option<(&str, &str)>,
+        query: &str,
+    ) -> Vec<DiskScriptCandidate> {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() && env.is_none() {
+            return Vec::new();
+        }
+        let in_env: Vec<&DiskScriptCandidate> = all
+            .iter()
+            .filter(|c| match env {
+                Some((profile, env_name)) => {
+                    c.profile_id == profile
+                        && ec2_manager::script_env::env_matches(c.env.as_deref(), env_name)
+                }
+                None => true,
+            })
+            .collect();
+        let exact = !q.is_empty() && in_env.iter().any(|c| c.id.to_ascii_lowercase() == q);
+        let mut out: Vec<DiskScriptCandidate> = in_env
+            .into_iter()
+            .filter(|c| {
+                if q.is_empty() {
+                    return true;
+                }
+                let id = c.id.to_ascii_lowercase();
+                if exact {
+                    id == q
+                } else {
+                    id.contains(&q)
+                        || c.name.to_ascii_lowercase().contains(&q)
+                        || c.dns.to_ascii_lowercase().contains(&q)
+                        || c.application.to_ascii_lowercase().contains(&q)
+                }
+            })
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+                .then_with(|| a.id.cmp(&b.id))
+                .then_with(|| a.env_label.cmp(&b.env_label))
+        });
+        out
+    }
+
+    /// The one instance a row has settled on: its only match, or the match
+    /// the person picked from the list.
+    fn agent_rem_selected(
+        matches: &[DiskScriptCandidate],
+        picked: &Option<(String, String)>,
+    ) -> Option<DiskScriptCandidate> {
+        if matches.len() == 1 {
+            return Some(matches[0].clone());
+        }
+        picked.as_ref().and_then(|(p, i)| {
+            matches.iter().find(|c| &c.profile_id == p && &c.id == i).cloned()
+        })
+    }
+
+    /// The report block copied from the dialog.
+    fn agent_rem_report_text(results: &[AgentRemResult]) -> String {
+        let mut out = String::new();
+        let ok = results
+            .iter()
+            .filter(|r| matches!(r.state, AgentRemState::Succeeded(_)))
+            .count();
+        out.push_str(&format!("{ok} of {} item(s) succeeded\n", results.len()));
+        for r in results {
+            let (tag, text) = match &r.state {
+                AgentRemState::Running(t) => ("RUNNING", t),
+                AgentRemState::Succeeded(t) => ("OK", t),
+                AgentRemState::Failed(t) => ("FAILED", t),
+            };
+            out.push_str(&format!("{tag}  {}: {text}\n", r.label));
+        }
+        out
+    }
+
+    /// Everything one host's worker needs, owned so it can move to a thread.
+    struct AgentRemJob {
+        run_id: u64,
+        instance_id: String,
+        /// Log prefix: `i-0abc (DEV1)`.
+        tag: String,
+        aws: AwsContext,
+        mode: ec2_manager::agent_remediation::AgentSet,
+        dry_run: bool,
+        stateramp: bool,
+        host_log_dir: String,
+        timeout: Duration,
+        poll: Duration,
+    }
+
+    /// One `get-command-invocation`: `(status, stdout, stderr)`.
+    ///
+    /// Not `ssm_wait_for_command`: that returns an error with no output for a
+    /// `Failed` command, and a remediation that failed is exactly the one
+    /// whose output is wanted.
+    fn agent_rem_invocation(
+        profile: &str,
+        region: &str,
+        instance_id: &str,
+        command_id: &str,
+    ) -> std::result::Result<(String, String, String), String> {
+        let output = aws_command()
+            .args([
+                "ssm",
+                "get-command-invocation",
+                "--profile",
+                profile,
+                "--region",
+                region,
+                "--command-id",
+                command_id,
+                "--instance-id",
+                instance_id,
+                "--query",
+                "[Status, StandardOutputContent, StandardErrorContent]",
+                "--output",
+                "json",
+            ])
+            .output()
+            .map_err(|e| format!("ssm get-command-invocation failed: {e}"))?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr);
+            return Err(err.trim().chars().take(300).collect());
+        }
+        let parsed: Vec<Option<String>> = serde_json::from_slice(&output.stdout)
+            .map_err(|e| format!("could not read the invocation: {e}"))?;
+        let mut it = parsed.into_iter();
+        Ok((
+            it.next().flatten().unwrap_or_default(),
+            it.next().flatten().unwrap_or_default(),
+            it.next().flatten().unwrap_or_default(),
+        ))
+    }
+
+    /// Remediate one host: SSM precheck, send the wrapped script, poll to a
+    /// verdict, and put the host's own log into the app log. Runs on its own
+    /// thread; everything it says goes out as `AgentRemEvent`s.
+    fn run_agent_remediation_host(
+        job: AgentRemJob,
+        tx: Sender<ProcEvent>,
+        egui_ctx: Option<egui::Context>,
+    ) {
+        use ec2_manager::agent_remediation as ar;
+        let send = |ev: AgentRemEvent| {
+            let _ = tx.send(ProcEvent::AgentRemediation(ev));
+            if let Some(c) = &egui_ctx {
+                c.request_repaint();
+            }
+        };
+        let say = |level: LogLevel, text: String| {
+            send(AgentRemEvent::Line { level, text: format!("{}: {text}", job.tag) });
+        };
+        let progress = |text: String| {
+            send(AgentRemEvent::Progress {
+                run_id: job.run_id,
+                instance_id: job.instance_id.clone(),
+                text,
+            });
+        };
+        let finish = |ok: bool, text: String| {
+            say(
+                if ok { LogLevel::Info } else { LogLevel::Error },
+                format!("{} - {text}", if ok { "SUCCEEDED" } else { "FAILED" }),
+            );
+            send(AgentRemEvent::Done {
+                run_id: job.run_id,
+                instance_id: job.instance_id.clone(),
+                ok,
+                text,
+            });
+        };
+
+        if !is_safe_instance_id(&job.instance_id) {
+            return finish(false, format!("refusing {:?}: not an instance id", job.instance_id));
+        }
+        say(
+            LogLevel::Warn,
+            format!(
+                "starting: {}{}, CrowdStrike CID {}, host log dir {}",
+                job.mode.label(),
+                if job.dry_run { " (dry run: nothing is changed)" } else { "" },
+                if job.stateramp { "StateRAMP" } else { "commercial" },
+                job.host_log_dir
+            ),
+        );
+
+        progress("Checking SSM…".to_string());
+        let filter = format!("Key=InstanceIds,Values={}", job.instance_id);
+        let info = aws_json(
+            &job.aws.profile,
+            &job.aws.region,
+            &["ssm", "describe-instance-information", "--filters", &filter],
+        );
+        match info.and_then(|j| ar::ssm_online(&j)) {
+            Ok(d) => say(LogLevel::Info, format!("SSM precheck passed: {d}")),
+            Err(e) => return finish(false, format!("SSM precheck failed: {e}")),
+        }
+
+        progress("Sending…".to_string());
+        let command = match ar::build_remote_command(
+            job.mode,
+            job.stateramp,
+            job.dry_run,
+            &job.host_log_dir,
+        ) {
+            Ok(c) => b64_script_command(&c),
+            Err(e) => return finish(false, format!("could not build the command: {e}")),
+        };
+        let command_id = match ssm_send_command(
+            &job.aws.profile,
+            &job.aws.region,
+            &job.instance_id,
+            &command,
+        ) {
+            Ok(id) => id,
+            Err(e) => return finish(false, format!("could not send the command: {e}")),
+        };
+        say(LogLevel::Info, format!("SSM command sent: {command_id}"));
+
+        let started = Instant::now();
+        let mut errors = 0u32;
+        let mut last_said = Duration::ZERO;
+        let (status, stdout, stderr) = loop {
+            std::thread::sleep(job.poll);
+            let elapsed = started.elapsed();
+            if elapsed > job.timeout {
+                return finish(
+                    false,
+                    format!(
+                        "no answer after {}s; the command may still be running on the host (check its log under {})",
+                        job.timeout.as_secs(),
+                        job.host_log_dir
+                    ),
+                );
+            }
+            match agent_rem_invocation(
+                &job.aws.profile,
+                &job.aws.region,
+                &job.instance_id,
+                &command_id,
+            ) {
+                Ok((status, out, err)) => {
+                    errors = 0;
+                    if matches!(
+                        status.as_str(),
+                        "Success"
+                            | "Failed"
+                            | "TimedOut"
+                            | "Cancelled"
+                            | "DeliveryTimedOut"
+                            | "ExecutionTimedOut"
+                            | "Undeliverable"
+                            | "Terminated"
+                    ) {
+                        break (status, out, err);
+                    }
+                    progress(format!("{status}… {}s", elapsed.as_secs()));
+                    if elapsed - last_said >= Duration::from_secs(60) {
+                        last_said = elapsed;
+                        say(
+                            LogLevel::Debug,
+                            format!("still running ({status}, {}s)", elapsed.as_secs()),
+                        );
+                    }
+                }
+                Err(e) => {
+                    // Right after the send the invocation may not exist yet.
+                    errors += 1;
+                    if errors >= 8 {
+                        return finish(false, format!("could not read the command's status: {e}"));
+                    }
+                }
+            }
+        };
+
+        let report = ar::parse_output(&stdout);
+        for line in report.log_lines.iter().filter(|l| !l.trim().is_empty()) {
+            let level = match ar::classify_line(line) {
+                ar::LineLevel::Error => LogLevel::Error,
+                ar::LineLevel::Warn => LogLevel::Warn,
+                // The host's own chatter: kept, and hidden by the Low
+                // verbosity button like any other debug line.
+                ar::LineLevel::Info => LogLevel::Debug,
+            };
+            say(level, format!("host: {line}"));
+        }
+        if !stderr.trim().is_empty() {
+            let err: String = stderr.trim().chars().take(2000).collect();
+            say(LogLevel::Warn, format!("remote stderr: {err}"));
+        }
+        if !report.host_log.is_empty() {
+            say(LogLevel::Info, format!("host log: {}", report.host_log));
+        }
+        if !report.summary_path.is_empty() {
+            say(LogLevel::Info, format!("host summary JSON: {}", report.summary_path));
+        }
+        let where_ = if report.host_log.is_empty() {
+            String::new()
+        } else {
+            format!(" (host log {})", report.host_log)
+        };
+        let ssm_note = if status == "Success" { String::new() } else { format!(" (SSM status {status})") };
+        match ar::verdict(&report, job.mode) {
+            ar::Verdict::Succeeded => finish(
+                true,
+                format!(
+                    "{}{}",
+                    ar::results_line(&report, job.mode),
+                    if job.dry_run { " (dry run, nothing was changed)" } else { "" }
+                ),
+            ),
+            ar::Verdict::Failed(why) => finish(false, format!("{why}{ssm_note}{where_}")),
+            ar::Verdict::Unconfirmed(why) => {
+                finish(false, format!("not confirmed: {why}{ssm_note}{where_}"))
+            }
+        }
     }
 
     /// How long the second Vault box gets once the first has finished.
@@ -11767,6 +12525,16 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         disk_script_enabled: bool,
         /// Toolbar lines for Scripts-menu volume upgrades.
         disk_script_lines: Vec<DiskScriptLine>,
+        /// Active Scripts -> On-Call -> Agent Remediation dialog, if any.
+        agent_rem_dialog: Option<AgentRemDialog>,
+        /// Whether the Agent Remediation entry is shown to the current OS
+        /// user (features.json `agent_remediation`: enabled AND named).
+        agent_remediation_enabled: bool,
+        agent_remediation_cfg: ec2_manager::features::AgentRemediationFeature,
+        /// Last Agent Remediation run id handed out.
+        agent_rem_run_seq: u64,
+        /// The node-exporter deploy waiting on a bastion terminal, if any.
+        agent_rem_node_run: Option<AgentRemNodeRun>,
         /// Active "Scripts → Bastion User Sync" dialog, if any.
         user_sync_dialog: Option<UserSyncDialog>,
         /// Whether the Bastion User Sync entry is shown to the current OS
@@ -12924,6 +13692,12 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     .vault_health_enabled_for(&ec2_manager::features::current_os_user()),
                 disk_script_dialog: None,
                 disk_script_lines: Vec::new(),
+                agent_rem_dialog: None,
+                agent_remediation_enabled: features
+                    .agent_remediation_enabled_for(&ec2_manager::features::current_os_user()),
+                agent_remediation_cfg: features.agent_remediation.clone(),
+                agent_rem_run_seq: 0,
+                agent_rem_node_run: None,
                 disk_script_enabled: DISK_SCRIPT_VISIBLE,
                 vault_iam_enabled: features
                     .vault_iam_enabled_for(&ec2_manager::features::current_os_user()),
@@ -13291,6 +14065,13 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 features.disk_grow_enabled_for(&os_user)
             );
             app.log_disk_grow(LogLevel::Info, disk_grow_gate);
+            let agent_rem_gate = format!(
+                "gates: agent_remediation={} (enabled={}, named={})",
+                features.agent_remediation_enabled_for(&os_user),
+                features.agent_remediation.enabled,
+                features.agent_remediation.is_listed_user(&os_user),
+            );
+            app.log_agent_remediation(LogLevel::Info, agent_rem_gate);
             let alerts_gate = format!("gates: alerts={}", app.alerts_enabled);
             app.log_alerts(LogLevel::Info, alerts_gate);
             let jira_gate = format!("gates: jira={}", app.jira_enabled);
@@ -14544,6 +15325,14 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
 
         fn log_disk_grow(&mut self, level: LogLevel, message: impl Into<String>) {
             self.log_from(LogSource::DiskGrow, level, message);
+        }
+
+        /// Everything Scripts -> On-Call -> Agent Remediation says about
+        /// itself: per-host progress, the remote script's log lines, the
+        /// startup gate line. Its own source so only
+        /// `agent_remediation.allowed_users` read it.
+        fn log_agent_remediation(&mut self, level: LogLevel, message: impl Into<String>) {
+            self.log_from(LogSource::AgentRemediation, level, message);
         }
 
         /// Everything the Jira Tickets feature says about itself. Its own
@@ -26209,6 +26998,8 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         env,
                         id: i.instance_id.clone(),
                         name: i.name.clone().unwrap_or_default(),
+                        dns: i.private_dns.clone().unwrap_or_default(),
+                        application: i.tags.get("ApplicationName").cloned().unwrap_or_default(),
                     });
                 }
             }
@@ -26656,6 +27447,1331 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 }
             }
             self.disk_script_dialog = Some(dlg);
+        }
+
+        /// Open "Scripts -> On-Call -> Agent Remediation". Priming the
+        /// accounts' inventories is what makes their instances findable.
+        fn open_agent_rem_dialog(&mut self) {
+            if !self.agent_remediation_enabled {
+                return;
+            }
+            let _ = self.script_environments();
+            self.agent_rem_dialog = Some(AgentRemDialog::new());
+        }
+
+        /// Open "Scripts -> On-Call -> Ansible Deploy": the Ansible half of
+        /// that dialog around a playbook name typed in. Same gate.
+        fn open_ansible_deploy_dialog(&mut self) {
+            if !self.agent_remediation_enabled {
+                return;
+            }
+            let _ = self.script_environments();
+            self.agent_rem_dialog = Some(AgentRemDialog::new_ansible_only());
+        }
+
+        /// Apply a worker's event: the log line always, the dialog only when
+        /// it is still showing that run.
+        fn handle_agent_rem_event(&mut self, ev: AgentRemEvent) {
+            match ev {
+                AgentRemEvent::Line { level, text } => {
+                    self.log_agent_remediation(level, text);
+                }
+                AgentRemEvent::Progress { run_id, instance_id, text } => {
+                    if let Some(d) = self.agent_rem_dialog.as_mut().filter(|d| d.run_id == run_id) {
+                        if let Some(r) = d.results.iter_mut().find(|r| r.instance_id == instance_id) {
+                            r.state = AgentRemState::Running(text);
+                        }
+                    }
+                }
+                AgentRemEvent::Done { run_id, instance_id, ok, text } => {
+                    if let Some(d) = self.agent_rem_dialog.as_mut().filter(|d| d.run_id == run_id) {
+                        if let Some(r) = d.results.iter_mut().find(|r| r.instance_id == instance_id) {
+                            r.state = if ok {
+                                AgentRemState::Succeeded(text)
+                            } else {
+                                AgentRemState::Failed(text)
+                            };
+                        }
+                        if !d.busy() {
+                            let ok = d
+                                .results
+                                .iter()
+                                .filter(|r| matches!(r.state, AgentRemState::Succeeded(_)))
+                                .count();
+                            let total = d.results.len();
+                            self.log_agent_remediation(
+                                if ok == total { LogLevel::Warn } else { LogLevel::Error },
+                                format!("run {run_id} finished: {ok} of {total} item(s) succeeded"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Start a run: one worker thread per selected host for the agent
+        /// reinstalls, and, when ticked, the node-exporter deploy in a
+        /// bastion terminal tab. Live mode and a usable login are required
+        /// for every host, checked here as well as by the dialog's Run button.
+        fn start_agent_rem_run(
+            &mut self,
+            dlg: &mut AgentRemDialog,
+            hosts: Vec<DiskScriptCandidate>,
+            node: Option<AgentRemNodePlan>,
+        ) {
+            use ec2_manager::agent_remediation as ar;
+            if !self.agent_remediation_enabled {
+                return;
+            }
+            self.agent_rem_run_seq += 1;
+            let run_id = self.agent_rem_run_seq;
+            let cfg = self.agent_remediation_cfg.clone();
+            dlg.run_id = run_id;
+            dlg.error = None;
+            // The confirmation stays ticked while the run is in progress and
+            // is spent when it ends (see render_agent_rem_dialog).
+            dlg.results.clear();
+            let mut what: Vec<String> = Vec::new();
+            if !dlg.agents.is_empty() {
+                what.push(format!("{} on {} host(s)", dlg.agents.label(), hosts.len()));
+            }
+            if let Some(plan) = &node {
+                let names: Vec<String> = plan
+                    .requests
+                    .iter()
+                    .map(|r| agent_rem_playbook_row(&r.playbook).1)
+                    .collect();
+                what.push(format!(
+                    "{} ({}) via bastion {}",
+                    names.join(" + "),
+                    plan.targets_desc,
+                    plan.bastion_label
+                ));
+            }
+            self.log_agent_remediation(
+                LogLevel::Warn,
+                format!(
+                    "run {run_id}: {}{} by {}",
+                    what.join(" + "),
+                    if dlg.dry_run { " (dry run)" } else { "" },
+                    ec2_manager::features::current_os_user()
+                ),
+            );
+            let hosts = if dlg.agents.is_empty() { Vec::new() } else { hosts };
+            for cand in hosts {
+                let label = cand.label();
+                let tag = format!("{} ({})", cand.id, cand.env_label);
+                let aws = self
+                    .profile_inventory_cache
+                    .get(&cand.profile_id)
+                    .map(|(_, c)| c.clone());
+                let refusal = match &aws {
+                    None => Some("no AWS context for that account".to_string()),
+                    Some(a) if a.mode != Mode::Live => Some("Live mode only: this profile is Sim".to_string()),
+                    Some(_) => self.script_env_auth_warning(&cand.profile_id),
+                };
+                if let Some(why) = refusal {
+                    self.log_agent_remediation(LogLevel::Error, format!("{tag}: not started - {why}"));
+                    dlg.results.push(AgentRemResult {
+                        instance_id: cand.id.clone(),
+                        label,
+                        state: AgentRemState::Failed(format!("not started - {why}")),
+                    });
+                    continue;
+                }
+                let aws = aws.expect("checked above");
+                dlg.results.push(AgentRemResult {
+                    instance_id: cand.id.clone(),
+                    label,
+                    state: AgentRemState::Running("Queued".to_string()),
+                });
+                let job = AgentRemJob {
+                    run_id,
+                    instance_id: cand.id.clone(),
+                    tag,
+                    stateramp: ar::is_stateramp_profile(&aws.profile),
+                    aws,
+                    mode: dlg.agents,
+                    dry_run: dlg.dry_run,
+                    host_log_dir: cfg.resolved_host_log_dir(),
+                    timeout: Duration::from_secs(cfg.resolved_ssm_timeout_secs()),
+                    poll: Duration::from_secs(cfg.resolved_poll_secs()),
+                };
+                let tx = self.proc_tx.clone();
+                let egui_ctx = self.egui_ctx.clone();
+                std::thread::spawn(move || run_agent_remediation_host(job, tx, egui_ctx));
+            }
+            if let Some(plan) = node {
+                self.start_agent_rem_node_run(dlg, run_id, plan);
+            }
+        }
+
+        /// Record ansible runs that could not start: in the log and as failed
+        /// rows in the report.
+        fn agent_rem_node_failed(
+            &mut self,
+            dlg: &mut AgentRemDialog,
+            rows: &[(&'static str, String)],
+            why: String,
+        ) {
+            for (key, label) in rows {
+                self.log_agent_remediation(LogLevel::Error, format!("{label}: not started - {why}"));
+                dlg.results.push(AgentRemResult {
+                    instance_id: (*key).to_string(),
+                    label: label.clone(),
+                    state: AgentRemState::Failed(format!("not started - {why}")),
+                });
+            }
+        }
+
+        /// Open (or reuse) the bastion tab and queue the playbook runs in it,
+        /// one login and one line per playbook. Each result is read off the
+        /// terminal by `poll_agent_rem_node_run`.
+        fn start_agent_rem_node_run(
+            &mut self,
+            dlg: &mut AgentRemDialog,
+            run_id: u64,
+            plan: AgentRemNodePlan,
+        ) {
+            use ec2_manager::ansible_deploy as ad;
+            let rows: Vec<(&'static str, String)> = plan
+                .requests
+                .iter()
+                .map(|r| {
+                    let (key, name) = agent_rem_playbook_row(&r.playbook);
+                    (key, format!("{name} on {} via {}", plan.targets_desc, plan.bastion_label))
+                })
+                .collect();
+            let Some(first) = plan.requests.first() else {
+                return;
+            };
+            if self.agent_rem_node_run.is_some()
+                || self.vault_health_run.is_some()
+                || self.create_user_run.is_some()
+                || self.vault_iam_run.is_some()
+                || self.pending_delete.is_some()
+                || !self.pending_script_runs.is_empty()
+            {
+                self.agent_rem_node_failed(dlg, &rows, "another Scripts run is still in progress".to_string());
+                return;
+            }
+            if let Some(why) = self.script_env_auth_warning(&plan.env_profile_id) {
+                self.agent_rem_node_failed(dlg, &rows, why);
+                return;
+            }
+            let base = format!(
+                "{:x}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or_default()
+            );
+            let runs: Vec<(ad::DeployRequest, String)> = plan
+                .requests
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (r.clone(), format!("{base}{i}")))
+                .collect();
+            let mut steps = match ad::steps_many(&runs) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.agent_rem_node_failed(dlg, &rows, e);
+                    return;
+                }
+            };
+            let Some((tab_id, wait_for_login)) =
+                self.ensure_bastion_session(&plan.bastion_id, &plan.env_profile_id)
+            else {
+                self.agent_rem_node_failed(
+                    dlg,
+                    &rows,
+                    format!("could not open a session to bastion {}", plan.bastion_id),
+                );
+                return;
+            };
+            // After the `sudo su -`, re-prepare the terminal so the worker
+            // can see the new prompt, as every other Scripts run does.
+            steps.insert(1, PREP_STEP_SENTINEL.to_string());
+            self.pending_script_runs.push(PendingScriptRun {
+                tab_id,
+                steps,
+                wait_for_login,
+                spawned: false,
+                label: format!("ansible {}", plan.bastion_id),
+                queued_at: Instant::now(),
+            });
+            for r in &plan.requests {
+                self.log_agent_remediation(
+                    LogLevel::Info,
+                    format!(
+                        "{}: logging in to bastion {} as {}; {} in {} for {}{}",
+                        agent_rem_playbook_row(&r.playbook).1,
+                        plan.bastion_id,
+                        r.login_user,
+                        r.playbook,
+                        r.ansible_dir,
+                        plan.targets_desc,
+                        if r.check { " (check mode: --check --diff)" } else { "" }
+                    ),
+                );
+            }
+            let jobs: Vec<AgentRemNodeJob> = runs
+                .iter()
+                .map(|(r, nonce)| {
+                    let (key, name) = agent_rem_playbook_row(&r.playbook);
+                    AgentRemNodeJob { key, name, nonce: nonce.clone(), done: false }
+                })
+                .collect();
+            self.agent_rem_node_run = Some(AgentRemNodeRun {
+                run_id,
+                tab_id,
+                jobs,
+                started: Instant::now(),
+                last_poll: Instant::now(),
+                secrets: vec![
+                    first.vault_password.clone(),
+                    ad::password_b64(&first.vault_password),
+                ],
+                bastion_label: plan.bastion_label.clone(),
+                check: first.check,
+                seen: false,
+            });
+            for (key, label) in rows {
+                dlg.results.push(AgentRemResult {
+                    instance_id: key.to_string(),
+                    label,
+                    state: AgentRemState::Running("Logging in to the bastion…".to_string()),
+                });
+            }
+            // Watch it happen: the terminal is where the playbook runs.
+            self.main_tab = MainTab::Connections;
+        }
+
+        /// Called every frame: read the bastion terminal for each playbook's
+        /// result marker, and finish a job when it is there, when the tab is
+        /// closed under it, or when it has waited too long.
+        fn poll_agent_rem_node_run(&mut self, ctx: &egui::Context) {
+            use ec2_manager::ansible_deploy as ad;
+            let Some(run) = self.agent_rem_node_run.as_ref() else {
+                return;
+            };
+            ctx.request_repaint_after(AGENT_REM_NODE_POLL);
+            if run.last_poll.elapsed() < AGENT_REM_NODE_POLL {
+                return;
+            }
+            let (tab_id, started, seen, run_id) = (run.tab_id, run.started, run.seen, run.run_id);
+            let pending: Vec<(usize, String, &'static str)> = run
+                .jobs
+                .iter()
+                .enumerate()
+                .filter(|(_, j)| !j.done)
+                .map(|(i, j)| (i, j.nonce.clone(), j.key))
+                .collect();
+            if let Some(r) = self.agent_rem_node_run.as_mut() {
+                r.last_poll = Instant::now();
+            }
+            let Some(text) = self
+                .pty_sessions
+                .get_mut(&tab_id)
+                .map(|s| full_screen_text(&mut s.parser))
+            else {
+                let why = if seen {
+                    Some("the bastion tab was closed before the run reported")
+                } else if started.elapsed() > Duration::from_secs(90) {
+                    Some("the bastion session never opened")
+                } else {
+                    None
+                };
+                if let Some(why) = why {
+                    for (i, _, _) in pending {
+                        self.finish_agent_rem_node_job(
+                            i,
+                            ad::DeployVerdict::Unconfirmed(why.to_string()),
+                            String::new(),
+                        );
+                    }
+                }
+                return;
+            };
+            if let Some(r) = self.agent_rem_node_run.as_mut() {
+                r.seen = true;
+            }
+            let timed_out = started.elapsed() > AGENT_REM_NODE_CAP;
+            for (i, nonce, key) in pending {
+                if ad::done_rc(&text, &nonce).is_some() {
+                    let verdict = ad::deploy_verdict(&text, &nonce);
+                    self.finish_agent_rem_node_job(i, verdict, text.clone());
+                    continue;
+                }
+                if timed_out {
+                    self.finish_agent_rem_node_job(
+                        i,
+                        ad::DeployVerdict::Unconfirmed(format!(
+                            "no result after {} minutes; check the bastion tab",
+                            AGENT_REM_NODE_CAP.as_secs() / 60
+                        )),
+                        text.clone(),
+                    );
+                    continue;
+                }
+                // Still going: say how far.
+                let phase = if ad::output_after_start(&text, &nonce).is_some() {
+                    format!("Running ansible-playbook… {}s", started.elapsed().as_secs())
+                } else if i == 0 {
+                    "Logging in to the bastion…".to_string()
+                } else {
+                    "Waiting for the previous playbook…".to_string()
+                };
+                self.handle_agent_rem_event(AgentRemEvent::Progress {
+                    run_id,
+                    instance_id: key.to_string(),
+                    text: phase,
+                });
+            }
+        }
+
+        /// End one playbook job: log what ansible said (never the password),
+        /// report it in the dialog, and drop the run once every job is done.
+        fn finish_agent_rem_node_job(
+            &mut self,
+            index: usize,
+            verdict: ec2_manager::ansible_deploy::DeployVerdict,
+            text: String,
+        ) {
+            use ec2_manager::ansible_deploy as ad;
+            let Some(run) = self.agent_rem_node_run.as_mut() else {
+                return;
+            };
+            let Some(job) = run.jobs.get_mut(index) else {
+                return;
+            };
+            if job.done {
+                return;
+            }
+            job.done = true;
+            let (key, nonce, name) = (job.key, job.nonce.clone(), job.name.to_ascii_lowercase());
+            let (run_id, check, bastion_label, secrets_owned) =
+                (run.run_id, run.check, run.bastion_label.clone(), run.secrets.clone());
+            if run.jobs.iter().all(|j| j.done) {
+                self.agent_rem_node_run = None;
+            }
+            let secrets: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
+            // Only this job's output, with anything secret masked, newest 400
+            // lines: the terminal also holds the login and the export.
+            if let Some(mine) = ad::output_after_start(&text, &nonce) {
+                let clean = ad::redact(mine, &secrets);
+                let lines: Vec<&str> = clean.lines().collect();
+                let skip = lines.len().saturating_sub(400);
+                for line in &lines[skip..] {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    let level = if lower.contains("fatal:")
+                        || lower.contains("failed!")
+                        || lower.contains("error!")
+                        || lower.contains("unreachable!")
+                    {
+                        LogLevel::Error
+                    } else if lower.contains("[warning]") {
+                        LogLevel::Warn
+                    } else {
+                        LogLevel::Debug
+                    };
+                    self.log_agent_remediation(level, format!("{name}: {line}"));
+                }
+                for row in ad::parse_play_recap(mine) {
+                    let level = if row.is_clean() { LogLevel::Info } else { LogLevel::Error };
+                    self.log_agent_remediation(level, format!("{name}: recap {}", row.describe()));
+                }
+            }
+            let (ok, summary) = match verdict {
+                ad::DeployVerdict::Succeeded { hosts, changed } => (
+                    true,
+                    format!(
+                        "{hosts} host(s) ok, {changed} changed{}",
+                        if check { " (check mode: nothing was changed)" } else { "" }
+                    ),
+                ),
+                ad::DeployVerdict::Failed(why) => (false, why),
+                ad::DeployVerdict::Unconfirmed(why) => (false, format!("not confirmed: {why}")),
+            };
+            self.log_agent_remediation(
+                if ok { LogLevel::Info } else { LogLevel::Error },
+                format!(
+                    "{name} via {bastion_label}: {} - {summary}",
+                    if ok { "SUCCEEDED" } else { "FAILED" }
+                ),
+            );
+            self.handle_agent_rem_event(AgentRemEvent::Done {
+                run_id,
+                instance_id: key.to_string(),
+                ok,
+                text: summary,
+            });
+        }
+
+        /// Render the Scripts -> On-Call -> Agent Remediation modal: one row
+        /// per host (account dropdown + instance search box, `-` removes it,
+        /// `+ Add host` adds one), the agents to reinstall, and a per-host
+        /// report once a run has started.
+        fn render_agent_rem_dialog(&mut self, ctx: &egui::Context) {
+            use ec2_manager::agent_remediation as ar;
+            let Some(mut dlg) = self.agent_rem_dialog.take() else {
+                return;
+            };
+            // Re-checked every frame, like the other gated dialogs.
+            if !self.agent_remediation_enabled {
+                return;
+            }
+            let environments: Vec<ScriptEnv> = self.script_environments();
+            let all = self.disk_script_candidates();
+            let busy = dlg.busy();
+            // One check of the confirmation buys one run: it is spent the
+            // moment the run ends, not when it starts.
+            if dlg.was_busy && !busy {
+                dlg.confirm = false;
+            }
+            dlg.was_busy = busy;
+
+            // Per row: what it matches, and the one instance it settled on.
+            // An instance an earlier row already settled on is not offered
+            // again: only earlier rows count, so a row's own list never
+            // depends on the ones below it and cannot flip as they change.
+            let mut taken: Vec<(String, String)> = Vec::new();
+            let mut rows: Vec<(Vec<DiskScriptCandidate>, Option<DiskScriptCandidate>)> = Vec::new();
+            let mut app_options: Vec<Vec<AppSel>> = Vec::new();
+            let mut app_sels: Vec<Option<AppSel>> = Vec::new();
+            for h in &dlg.hosts {
+                let env = (!h.env_profile_id.is_empty())
+                    .then(|| (h.env_profile_id.as_str(), h.env_name.as_str()));
+                let m_all = agent_rem_matches(&all, env, &h.query);
+                // Offered from everything the search found, taken or not:
+                // the group still contains the instances other rows took.
+                let options = agent_rem_app_options(&m_all);
+                let app_sel = h.app_pick.as_ref().and_then(|(p, e, a)| {
+                    options
+                        .iter()
+                        .find(|o| {
+                            o.profile_id == *p
+                                && o.app == *a
+                                && o.env.as_deref().unwrap_or("").eq_ignore_ascii_case(e)
+                        })
+                        .cloned()
+                });
+                let mut m = m_all;
+                m.retain(|c| !taken.iter().any(|(p, id)| *p == c.profile_id && *id == c.id));
+                let s = if app_sel.is_some() {
+                    None
+                } else {
+                    agent_rem_selected(&m, &h.picked)
+                };
+                if let Some(c) = &s {
+                    taken.push((c.profile_id.clone(), c.id.clone()));
+                }
+                rows.push((m, s));
+                app_options.push(options);
+                app_sels.push(app_sel);
+            }
+            let selected: Vec<Option<DiskScriptCandidate>> =
+                rows.iter().map(|(_, s)| s.clone()).collect();
+            // The account each row is about: its instance's, or its group's.
+            let row_profile: Vec<Option<String>> = selected
+                .iter()
+                .zip(&app_sels)
+                .map(|(s, a)| {
+                    s.as_ref()
+                        .map(|c| c.profile_id.clone())
+                        .or_else(|| a.as_ref().map(|a| a.profile_id.clone()))
+                })
+                .collect();
+            let warnings: Vec<Option<String>> = row_profile
+                .iter()
+                .map(|p| p.as_ref().and_then(|p| self.script_env_auth_warning(p)))
+                .collect();
+            let live: Vec<bool> = row_profile
+                .iter()
+                .map(|p| {
+                    p.as_ref()
+                        .and_then(|p| self.profile_inventory_cache.get(p))
+                        .is_some_and(|(_, c)| c.mode == Mode::Live)
+                })
+                .collect();
+            let stateramp: Vec<bool> = selected
+                .iter()
+                .map(|s| {
+                    s.as_ref()
+                        .and_then(|c| self.profile_inventory_cache.get(&c.profile_id))
+                        .is_some_and(|(_, c)| ar::is_stateramp_profile(&c.profile))
+                })
+                .collect();
+            let duplicate: Vec<bool> = selected
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    s.as_ref().is_some_and(|c| {
+                        selected.iter().enumerate().any(|(j, o)| {
+                            j != i
+                                && o.as_ref()
+                                    .is_some_and(|o| o.profile_id == c.profile_id && o.id == c.id)
+                        })
+                    })
+                })
+                .collect();
+            let all_selected = selected
+                .iter()
+                .zip(&app_sels)
+                .all(|(s, a)| s.is_some() || a.is_some());
+            let n_hosts = selected.len();
+            let want_agents = !dlg.agents.is_empty();
+            let want_node = dlg.node.any() || dlg.ansible_only;
+            let nothing_ticked = !want_agents && !want_node;
+            let rows_problem = !all_selected
+                || duplicate.iter().any(|d| *d)
+                || live.iter().any(|l| !*l)
+                || warnings.iter().any(Option::is_some);
+            let rows_needed = want_agents || want_node;
+
+            // Ansible deploys: the environment is the one the chosen hosts are
+            // in (one inventory per run), the bastion defaults to the primary,
+            // and the login, directory and key follow what they are derived
+            // from until somebody types over them.
+            let mut host_envs: Vec<(String, String)> = Vec::new();
+            let envs_of_rows = selected
+                .iter()
+                .flatten()
+                .map(|c| (c.profile_id.clone(), c.env.clone().unwrap_or_default()))
+                .chain(
+                    app_sels
+                        .iter()
+                        .flatten()
+                        .map(|a| (a.profile_id.clone(), a.env.clone().unwrap_or_default())),
+                );
+            for e in envs_of_rows {
+                if !host_envs
+                    .iter()
+                    .any(|x| x.0 == e.0 && x.1.eq_ignore_ascii_case(&e.1))
+                {
+                    host_envs.push(e);
+                }
+            }
+            let mut app_groups: Vec<String> = Vec::new();
+            for a in app_sels.iter().flatten() {
+                if !app_groups.contains(&a.app) {
+                    app_groups.push(a.app.clone());
+                }
+            }
+            let app_with_agents = want_agents && !app_groups.is_empty();
+            let mixed_envs = host_envs.len() > 1;
+            if want_node {
+                let (profile, env) = host_envs.first().cloned().unwrap_or_default();
+                dlg.node.env_profile_id = profile;
+                dlg.node.env_name = env;
+            }
+            let node_instances = if want_node {
+                self.env_instances(&dlg.node.env_profile_id, &dlg.node.env_name)
+            } else {
+                Vec::new()
+            };
+            let node_bastions: Vec<(String, String)> = if want_node {
+                node_bastion_candidates(
+                    &node_instances,
+                    &self.primary_bastion_filter,
+                    &self.secondary_bastion_filter,
+                )
+            } else {
+                Vec::new()
+            };
+            if want_node {
+                if !dlg.node.bastion_id.is_empty()
+                    && !node_bastions.iter().any(|(id, _)| *id == dlg.node.bastion_id)
+                {
+                    dlg.node.bastion_id.clear();
+                    dlg.node.bastion_label.clear();
+                }
+                if dlg.node.bastion_id.is_empty() {
+                    let primary = bastion_candidates(&node_instances, &self.primary_bastion_filter);
+                    let pick = primary
+                        .into_iter()
+                        .find(|(id, _)| node_bastions.iter().any(|(n, _)| n == id))
+                        .or_else(|| node_bastions.first().cloned());
+                    if let Some((id, name)) = pick {
+                        dlg.node.bastion_label = if name.trim().is_empty() {
+                            format!("(no name)  {id}")
+                        } else {
+                            format!("{name}  {id}")
+                        };
+                        dlg.node.bastion_id = id;
+                    }
+                }
+                if !dlg.node.login_user_edited {
+                    dlg.node.login_user = self
+                        .config
+                        .person_login(&dlg.node.env_profile_id, &dlg.node.env_name)
+                        .unwrap_or_else(|| {
+                            self.config
+                                .resolve_ssh_user(&dlg.node.env_profile_id, &dlg.node.env_name)
+                        });
+                }
+            }
+            let node_bastion_name: String = node_bastions
+                .iter()
+                .find(|(id, _)| *id == dlg.node.bastion_id)
+                .map(|(_, n)| n.trim().to_string())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| dlg.node.bastion_id.clone());
+            if want_node {
+                if !dlg.node.ansible_dir_edited {
+                    dlg.node.ansible_dir = ec2_manager::ansible_deploy::default_ansible_dir();
+                }
+                if !dlg.node.key_edited {
+                    dlg.node.key_path =
+                        ec2_manager::ansible_deploy::default_key_path(&node_bastion_name);
+                }
+            }
+            let selected_ids: Vec<String> =
+                selected.iter().flatten().map(|c| c.id.clone()).collect();
+            let node_targets = if want_node {
+                let lookup = |id: &str| -> Option<NodeInstanceInfo> {
+                    self.profile_inventory_cache
+                        .values()
+                        .find_map(|(inv, _)| inv.instances.iter().find(|i| i.instance_id == id))
+                        .map(|i| NodeInstanceInfo {
+                            private_dns: i.private_dns.clone(),
+                            application: i.tags.get("ApplicationName").cloned(),
+                            env: instance_env(i),
+                        })
+                };
+                node_exporter_targets_with_apps(
+                    dlg.node.target_kind,
+                    &dlg.node.targets,
+                    &selected_ids,
+                    &app_groups,
+                    &dlg.node.env_name,
+                    &lookup,
+                )
+            } else {
+                Ok(NodeTargets::default())
+            };
+            let node_targets_desc = match &node_targets {
+                Ok(t) if t.hosts > 0 && !t.whole.is_empty() => format!(
+                    "{} host(s) plus every host in {}",
+                    t.hosts,
+                    t.whole.join(", ")
+                ),
+                Ok(t) if t.hosts > 0 => {
+                    format!("{} host(s) in {}", t.hosts, t.groups.join(", "))
+                }
+                Ok(t) => format!("every host in {}", t.groups.join(", ")),
+                Err(_) => String::new(),
+            };
+            let node_request: std::result::Result<Vec<ec2_manager::ansible_deploy::DeployRequest>, String> =
+                if !want_node {
+                    Err(String::new())
+                } else {
+                    match &node_targets {
+                        Err(e) => Err(e.clone()),
+                        Ok(_) if dlg.node.bastion_id.is_empty() => Err("Choose the bastion.".to_string()),
+                        Ok(t) => {
+                            let mut playbooks: Vec<String> = Vec::new();
+                            if dlg.ansible_only {
+                                playbooks.push(dlg.playbook.trim().to_string());
+                            } else {
+                                if dlg.node.enabled {
+                                    playbooks.push(ec2_manager::ansible_deploy::NODE_EXPORTER_PLAYBOOK.to_string());
+                                }
+                                if dlg.node.filebeat {
+                                    playbooks.push(ec2_manager::ansible_deploy::FILEBEAT_PLAYBOOK.to_string());
+                                }
+                            }
+                            playbooks
+                                .into_iter()
+                                .map(|playbook| {
+                                    let req = ec2_manager::ansible_deploy::DeployRequest {
+                                        playbook,
+                                        login_user: dlg.node.login_user.trim().to_string(),
+                                        ansible_dir: dlg.node.ansible_dir.trim().to_string(),
+                                        env: dlg.node.env_name.clone(),
+                                        inventory: dlg.node.inventory.trim().to_string(),
+                                        key_path: dlg.node.key_path.trim().to_string(),
+                                        vault_password: dlg.node.vault_password.clone(),
+                                        groups: t.groups.clone(),
+                                        limit: t.limit.clone(),
+                                        check: dlg.dry_run,
+                                    };
+                                    req.validate().map(|_| req)
+                                })
+                                .collect()
+                        }
+                    }
+                };
+            let node_live = self
+                .profile_inventory_cache
+                .get(&dlg.node.env_profile_id)
+                .is_some_and(|(_, c)| c.mode == Mode::Live);
+            let node_auth = if want_node {
+                self.script_env_auth_warning(&dlg.node.env_profile_id)
+            } else {
+                None
+            };
+            let node_problem: Option<String> = if !want_node {
+                None
+            } else if dlg.node.env_profile_id.is_empty() {
+                Some("Choose the host(s) above: the deploy uses their environment.".to_string())
+            } else if mixed_envs {
+                Some("The hosts are in more than one environment; an Ansible deploy runs against one inventory.".to_string())
+            } else if !node_live {
+                Some("Live mode only: this profile is Sim.".to_string())
+            } else if let Some(w) = node_auth {
+                Some(w)
+            } else {
+                node_request.as_ref().err().cloned()
+            };
+            let problems = (rows_needed && rows_problem) || node_problem.is_some() || app_with_agents;
+            let ready = !nothing_ticked && !problems && !busy && (dlg.dry_run || dlg.confirm);
+            let confirm_text = {
+                let mut parts: Vec<String> = Vec::new();
+                if want_agents {
+                    parts.push(format!(
+                        "stop, uninstall and reinstall {} on {} host(s)",
+                        dlg.agents.label(),
+                        n_hosts
+                    ));
+                }
+                if want_node {
+                    let mut what: Vec<String> = Vec::new();
+                    if dlg.ansible_only {
+                        what.push(dlg.playbook.trim().to_string());
+                    }
+                    if dlg.node.enabled {
+                        what.push("node exporter".to_string());
+                    }
+                    if dlg.node.filebeat {
+                        what.push("filebeat".to_string());
+                    }
+                    parts.push(if node_targets_desc.is_empty() {
+                        format!("deploy {}", what.join(" and "))
+                    } else {
+                        format!("deploy {} to {node_targets_desc}", what.join(" and "))
+                    });
+                }
+                format!("I understand this will {}", parts.join(" and "))
+            };
+
+            let amber = egui::Color32::from_rgb(220, 150, 60);
+            let red = egui::Color32::from_rgb(220, 80, 80);
+            let green = egui::Color32::from_rgb(80, 180, 100);
+            let mut window_open = true;
+            let mut add_row = false;
+            let mut remove_row: Option<usize> = None;
+            let mut do_run = false;
+
+            let title = if dlg.ansible_only {
+                "Scripts — Ansible Deploy"
+            } else {
+                "Scripts — Fix Missing Agent Info"
+            };
+            egui::Window::new(title)
+                .collapsible(false)
+                .resizable(true)
+                .open(&mut window_open)
+                .pivot(egui::Align2::CENTER_CENTER)
+                .default_pos(ctx.content_rect().center())
+                .default_width(720.0)
+                // Never wider than the screen, whatever a long line of text
+                // (many ApplicationName groups, a long error) asks for: text
+                // wraps at this width instead of stretching the window.
+                .max_width((ctx.content_rect().width() - 40.0).max(400.0))
+                .max_height((ctx.content_rect().height() - 40.0).max(300.0))
+                .show(ctx, |ui| {
+                    ui.label(if dlg.ansible_only {
+                        "Run a playbook from the CatalystDevOps ansible directory on the hosts below, from a bastion."
+                    } else {
+                        "Check what needs fixing. Each check answers a Missing-*-Info alert."
+                    });
+                    ui.add_space(6.0);
+                    ui.add_enabled_ui(!busy, |ui| {
+                        if !dlg.ansible_only {
+                            ui.label(egui::RichText::new("What needs fixing").strong());
+                            ui.checkbox(
+                                &mut dlg.agents.crowdstrike,
+                                "CrowdStrike: reinstall the Falcon sensor over SSM (Missing-Crowdstrike-Info)",
+                            );
+                            ui.checkbox(
+                                &mut dlg.agents.qualys,
+                                "Qualys: reinstall the cloud agent over SSM (Missing-Qualys-Info)",
+                            );
+                            ui.checkbox(
+                                &mut dlg.node.enabled,
+                                "Deploy Node Exporter: run the Ansible playbook from a bastion (Missing-Node-Exporter-Info)",
+                            );
+                            ui.checkbox(
+                                &mut dlg.node.filebeat,
+                                "Deploy Filebeat: run the Ansible playbook from a bastion (Missing-Filebeat-Info)",
+                            );
+                            ui.add_space(6.0);
+                        }
+                        ui.label(
+                            egui::RichText::new(if dlg.ansible_only {
+                                "Hosts (the playbook runs on these)"
+                            } else if want_agents {
+                                "Hosts"
+                            } else {
+                                "Hosts (the CrowdStrike/Qualys reinstalls and the Ansible deploys run on these)"
+                            })
+                            .strong(),
+                        );
+                        for i in 0..n_hosts {
+                            let (matches, sel) = &rows[i];
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{}.", i + 1));
+                                let h = &mut dlg.hosts[i];
+                                let env_label = environments
+                                    .iter()
+                                    .find(|e| e.account_id == h.env_profile_id && e.env == h.env_name)
+                                    .map(script_env_label)
+                                    .unwrap_or_else(|| "Any account".to_string());
+                                egui::ComboBox::from_id_salt(("agent_rem_env", i))
+                                    .selected_text(env_label)
+                                    .width(240.0)
+                                    .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_label(h.env_profile_id.is_empty(), "Any account")
+                                            .clicked()
+                                        {
+                                            h.env_profile_id.clear();
+                                            h.env_name.clear();
+                                            h.picked = None;
+                                            h.app_pick = None;
+                                            ui.close();
+                                        }
+                                        for row in &environments {
+                                            let on = row.account_id == h.env_profile_id
+                                                && row.env == h.env_name;
+                                            if ui.selectable_label(on, script_env_label(row)).clicked() {
+                                                h.env_profile_id = row.account_id.clone();
+                                                h.env_name = row.env.clone();
+                                                h.picked = None;
+                                                h.app_pick = None;
+                                                ui.close();
+                                            }
+                                        }
+                                    });
+                                let edit = ui.add(
+                                    egui::TextEdit::singleline(&mut h.query)
+                                        .hint_text("Name or ApplicationName")
+                                        .desired_width(200.0),
+                                );
+                                if edit.changed() {
+                                    h.picked = None;
+                                    h.app_pick = None;
+                                }
+                                let opts = &app_options[i];
+                                let app_sel = &app_sels[i];
+                                if !matches.is_empty() || !opts.is_empty() {
+                                    // `ApplicationName: <app>` is offered only when
+                                    // the search returned instances (the options
+                                    // come from them); the environment is added
+                                    // only when the choices span more than one.
+                                    let multi_env = opts
+                                        .first()
+                                        .is_some_and(|f| opts.iter().any(|o| o.env_label != f.env_label));
+                                    let app_label = |a: &AppSel| {
+                                        if multi_env {
+                                            format!("ApplicationName: {} ({})", a.app, a.env_label)
+                                        } else {
+                                            format!("ApplicationName: {}", a.app)
+                                        }
+                                    };
+                                    let shown = if let Some(a) = app_sel {
+                                        app_label(a)
+                                    } else {
+                                        sel.as_ref().map(|c| c.label()).unwrap_or_else(|| {
+                                            format!("choose ({} match)", matches.len())
+                                        })
+                                    };
+                                    egui::ComboBox::from_id_salt(("agent_rem_pick", i))
+                                        .selected_text(shown)
+                                        .width(260.0)
+                                        .show_ui(ui, |ui| {
+                                            for a in opts {
+                                                let on = app_sel.as_ref() == Some(a);
+                                                if ui.selectable_label(on, app_label(a)).clicked() {
+                                                    h.app_pick = Some((
+                                                        a.profile_id.clone(),
+                                                        a.env.clone().unwrap_or_default(),
+                                                        a.app.clone(),
+                                                    ));
+                                                    h.picked = None;
+                                                    ui.close();
+                                                }
+                                            }
+                                            if !opts.is_empty() && !matches.is_empty() {
+                                                ui.separator();
+                                            }
+                                            for c in matches {
+                                                let on = sel.as_ref().is_some_and(|s| {
+                                                    s.profile_id == c.profile_id && s.id == c.id
+                                                });
+                                                if ui.selectable_label(on, c.label()).clicked() {
+                                                    h.picked =
+                                                        Some((c.profile_id.clone(), c.id.clone()));
+                                                    h.app_pick = None;
+                                                    ui.close();
+                                                }
+                                            }
+                                        });
+                                }
+                                if ui
+                                    .add_enabled(n_hosts > 1, egui::Button::new("-"))
+                                    .on_hover_text("Remove this host")
+                                    .clicked()
+                                {
+                                    remove_row = Some(i);
+                                }
+                            });
+                            if let Some(a) = &app_sels[i] {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "     ApplicationName: {}  |  every {} host in {} (Ansible deploys)",
+                                        a.app, a.app, a.env_label
+                                    ))
+                                    .weak(),
+                                );
+                                if want_agents {
+                                    note_label(
+                                        ui,
+                                        red,
+                                        "An ApplicationName row is for the Ansible deploys only: pick an instance for the CrowdStrike/Qualys reinstall.",
+                                    );
+                                }
+                            } else {
+                                match sel {
+                                    Some(c) => {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "     {}  |  CrowdStrike CID: {}",
+                                                c.label(),
+                                                if stateramp[i] { "StateRAMP" } else { "commercial" }
+                                            ))
+                                            .weak(),
+                                        );
+                                    }
+                                    None if all.is_empty() => {
+                                        note_label(
+                                            ui,
+                                            amber,
+                                            "No inventory is loaded yet: open the Inventory tab so the accounts load.",
+                                        );
+                                    }
+                                    None if matches.is_empty()
+                                        && dlg.hosts[i].query.trim().is_empty()
+                                        && dlg.hosts[i].env_profile_id.is_empty() =>
+                                    {
+                                        ui.weak("     Type a name or ApplicationName (an instance id or DNS name works too), or choose an account to list its instances.");
+                                    }
+                                    None if matches.is_empty() => {
+                                        note_label(
+                                            ui,
+                                            amber,
+                                            "No instances: refresh the inventory or revise the search.",
+                                        );
+                                    }
+                                    None => {
+                                        ui.weak(format!(
+                                            "     {} instances match: pick one from the list.",
+                                            matches.len()
+                                        ));
+                                    }
+                                }
+                            }
+                            if (sel.is_some() || app_sels[i].is_some()) && !live[i] {
+                                note_label(ui, red, "Live mode only: this profile is Sim.");
+                            }
+                            if duplicate[i] {
+                                note_label(ui, red, "This instance is listed more than once.");
+                            }
+                            if let Some(w) = &warnings[i] {
+                                note_label(ui, red, w.as_str());
+                            }
+                            ui.add_space(2.0);
+                        }
+                        if ui
+                            .button("+ Add host")
+                            .on_hover_text("Add another account and instance")
+                            .clicked()
+                        {
+                            add_row = true;
+                        }
+
+                        if dlg.node.any() || dlg.ansible_only {
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.label(egui::RichText::new("Ansible deploys (from a bastion)").strong());
+                            egui::Grid::new("agent_rem_node_grid")
+                                .num_columns(2)
+                                .spacing([10.0, 6.0])
+                                .show(ui, |ui| {
+                                    if dlg.ansible_only {
+                                        ui.label("Playbook (yaml):");
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut dlg.playbook)
+                                                .hint_text("e.g. deploy_filebeat_no_tls.yaml")
+                                                .desired_width(320.0),
+                                        );
+                                        ui.end_row();
+                                    }
+                                    ui.label("Environment:");
+                                    ui.label(if dlg.node.env_profile_id.is_empty() {
+                                        "choose a host above".to_string()
+                                    } else if dlg.node.env_name.is_empty() {
+                                        "(the hosts' account)".to_string()
+                                    } else {
+                                        format!("{}  (from the hosts above)", dlg.node.env_name.to_uppercase())
+                                    });
+                                    ui.end_row();
+
+                                    Self::bastion_combo_ui(
+                                        ui,
+                                        "agent_rem_node_bastion",
+                                        "Bastion:",
+                                        "",
+                                        &mut dlg.node.bastion_id,
+                                        &mut dlg.node.bastion_label,
+                                        &node_bastions,
+                                    );
+                                    ui.end_row();
+
+                                    ui.label("Username:");
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut dlg.node.login_user)
+                                                    .hint_text("firstname.lastname")
+                                                    .desired_width(220.0),
+                                            )
+                                            .changed()
+                                        {
+                                            dlg.node.login_user_edited = true;
+                                        }
+                                        ui.checkbox(&mut dlg.node.save_login, "Save for next time")
+                                            .on_hover_text(
+                                                "Remember this username as the default for the \
+                                                 Ansible deploys, in every environment.",
+                                            );
+                                    });
+                                    ui.end_row();
+
+                                    ui.label("Ansible directory:");
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut dlg.node.ansible_dir)
+                                                .desired_width(320.0),
+                                        )
+                                        .changed()
+                                    {
+                                        dlg.node.ansible_dir_edited = true;
+                                    }
+                                    ui.end_row();
+
+                                    ui.label("SSH key:");
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut dlg.node.key_path)
+                                                .desired_width(320.0),
+                                        )
+                                        .changed()
+                                    {
+                                        dlg.node.key_edited = true;
+                                    }
+                                    ui.end_row();
+
+                                    ui.label("Ansible vault password:");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut dlg.node.vault_password)
+                                            .password(true)
+                                            .desired_width(320.0),
+                                    );
+                                    ui.end_row();
+
+                                    ui.label("Inventory (optional):");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut dlg.node.inventory)
+                                            .hint_text("blank = the environment's dynamic inventory")
+                                            .desired_width(320.0),
+                                    );
+                                    ui.end_row();
+                                });
+                            if let Ok(t) = &node_targets {
+                                ui.weak(format!(
+                                    "Plays against ApplicationName {}: {}",
+                                    t.groups.join(", "),
+                                    node_targets_desc
+                                ));
+                            }
+                            if let Some(p) = &node_problem {
+                                note_label(ui, red, p.as_str());
+                            }
+                            ui.separator();
+                        }
+                        ui.add_space(8.0);
+                        // Locked while a run is going, so what is ticked is what
+                        // is running.
+                        ui.add_enabled_ui(!busy, |ui| {
+                            ui.checkbox(
+                                &mut dlg.dry_run,
+                                if dlg.ansible_only {
+                                    "Dry run: ansible --check --diff, changes nothing"
+                                } else {
+                                    "Dry run: checks only, changes nothing (agents run with \
+                                     --dry-run; ansible runs --check --diff)"
+                                },
+                            );
+                            if !dlg.dry_run {
+                                ui.checkbox(&mut dlg.confirm, confirm_text.as_str());
+                            }
+                        });
+                    });
+
+                    if let Some(e) = &dlg.error {
+                        note_label(ui, red, e.as_str());
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                ready,
+                                egui::Button::new(if dlg.dry_run { "Run dry run" } else { "Run" }),
+                            )
+                            .on_disabled_hover_text(if busy {
+                                "A run is in progress."
+                            } else if nothing_ticked {
+                                "Check what needs fixing."
+                            } else if rows_needed && !all_selected {
+                                "Every row needs one instance chosen."
+                            } else if problems {
+                                "Fix the problems listed above."
+                            } else {
+                                "Check the confirmation first, or choose Dry run."
+                            })
+                            .clicked()
+                        {
+                            do_run = true;
+                        }
+                        if busy {
+                            ui.spinner();
+                            ui.label("Running…");
+                        }
+                    });
+
+                    if !dlg.results.is_empty() {
+                        ui.separator();
+                        let ok = dlg
+                            .results
+                            .iter()
+                            .filter(|r| matches!(r.state, AgentRemState::Succeeded(_)))
+                            .count();
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Report").strong());
+                            if busy {
+                                ui.label(format!("{ok} of {} done so far", dlg.results.len()));
+                            } else {
+                                let colour = if ok == dlg.results.len() { green } else { red };
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{ok} of {} item(s) succeeded",
+                                        dlg.results.len()
+                                    ))
+                                    .strong()
+                                    .color(colour),
+                                );
+                            }
+                            if ui.small_button("Copy").clicked() {
+                                ui.ctx().copy_text(agent_rem_report_text(&dlg.results));
+                            }
+                            if !busy && ui.small_button("Clear").clicked() {
+                                dlg.results.clear();
+                            }
+                        });
+                        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                            egui::Grid::new("agent_rem_report")
+                                .num_columns(3)
+                                .spacing([10.0, 4.0])
+                                .striped(true)
+                                .show(ui, |ui| {
+                                    for r in &dlg.results {
+                                        let (tag, colour, text) = match &r.state {
+                                            AgentRemState::Running(t) => ("RUNNING", amber, t),
+                                            AgentRemState::Succeeded(t) => ("OK", green, t),
+                                            AgentRemState::Failed(t) => ("FAILED", red, t),
+                                        };
+                                        ui.label(egui::RichText::new(tag).strong().color(colour));
+                                        ui.label(r.label.as_str());
+                                        ui.label(text.as_str());
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                        ui.weak(
+                            "Full detail, including the remote script's own log, is under \
+                             Logs -> Sources -> Agent Remediation.",
+                        );
+                    }
+                });
+
+            if !window_open {
+                // A run in flight carries on and keeps logging.
+                self.agent_rem_dialog = None;
+                return;
+            }
+            if busy {
+                ctx.request_repaint_after(Duration::from_millis(500));
+            }
+            if add_row {
+                let seed = dlg.hosts.last().cloned().unwrap_or_default();
+                dlg.hosts.push(AgentRemHost {
+                    env_profile_id: seed.env_profile_id,
+                    env_name: seed.env_name,
+                    ..Default::default()
+                });
+            }
+            if let Some(i) = remove_row {
+                if dlg.hosts.len() > 1 && i < dlg.hosts.len() {
+                    dlg.hosts.remove(i);
+                }
+            }
+            if do_run && ready {
+                let hosts: Vec<DiskScriptCandidate> = if want_agents {
+                    selected.into_iter().flatten().collect()
+                } else {
+                    Vec::new()
+                };
+                let plan = if want_node {
+                    node_request.ok().map(|requests| AgentRemNodePlan {
+                        requests,
+                        env_profile_id: dlg.node.env_profile_id.clone(),
+                        bastion_id: dlg.node.bastion_id.clone(),
+                        bastion_label: node_bastion_name.clone(),
+                        targets_desc: node_targets_desc.clone(),
+                    })
+                } else {
+                    None
+                };
+                self.start_agent_rem_run(&mut dlg, hosts, plan);
+                // Remember the username once the run has been accepted.
+                if want_node && dlg.node.save_login {
+                    let user = dlg.node.login_user.trim().to_string();
+                    if !user.is_empty() && self.config.ansible_login.as_deref() != Some(user.as_str()) {
+                        self.config.ansible_login = Some(user.clone());
+                        let _ = self.config.save();
+                        self.log_agent_remediation(
+                            LogLevel::Info,
+                            format!("saved {user} as the default bastion login for Ansible deploys"),
+                        );
+                    }
+                }
+            }
+            self.agent_rem_dialog = Some(dlg);
         }
 
         /// Open a session on each Vault box and queue the health check on
@@ -30506,6 +32622,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     }
                     ProcEvent::DiskScriptStatus { key, text, state } => {
                         self.set_disk_script_line(key, text, state);
+                    }
+                    ProcEvent::AgentRemediation(ev) => {
+                        self.handle_agent_rem_event(ev);
                     }
                     ProcEvent::PowerProgress { instance_id, phase } => {
                         // Only the run that owns the line may move it: a
@@ -45231,6 +47350,17 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                             );
                         });
                     }
+                    if vis.agent_remediation {
+                        ui.horizontal(|ui| {
+                            ui.label("Missing Agent Info");
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.checkbox(&mut self.oncall_filters.agent_remediation, "");
+                                },
+                            );
+                        });
+                    }
                 })
                 .response
                 .on_hover_text(
@@ -45683,7 +47813,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 self.render_vault_iam_dialog(ctx);
                 self.render_vault_health_dialog(ctx);
                 self.render_disk_script_dialog(ctx);
+                self.render_agent_rem_dialog(ctx);
                 self.poll_vault_health_run(ctx);
+                self.poll_agent_rem_node_run(ctx);
                 self.expire_vault_health_notice(ctx);
                 self.render_vault_inventory_dialog(ctx);
                 self.poll_cassandra_events();
@@ -46343,6 +48475,8 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                             + usize::from(self.vault_iam_enabled)
                             + usize::from(self.vault_health_enabled)
                             + usize::from(self.disk_script_enabled)
+                            + usize::from(self.agent_remediation_enabled)
+                            + usize::from(self.agent_remediation_enabled)
                             + usize::from(self.vault_iam_delete_enabled)
                             + usize::from(self.cassandra_cert_enabled)
                             + self.default_scripts.len()
@@ -46357,6 +48491,8 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         let mut open_vault_iam: Option<bool> = None;
                         let mut open_vault_health = false;
                         let mut open_disk_script = false;
+                        let mut open_agent_rem = false;
+                        let mut open_ansible_deploy = false;
                         let mut open_cassandra = false;
                         let mut open_user_sync = false;
                         egui::ComboBox::from_id_salt("scripts_menu")
@@ -46364,7 +48500,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                             .show_ui(ui, |ui| {
                                 // On-call scripts live in their own submenu at the top; it
                                 // is hidden unless one of its entries is armed.
-                                if self.vault_health_enabled || self.disk_script_enabled {
+                                if self.vault_health_enabled || self.disk_script_enabled || self.agent_remediation_enabled {
                                     ui.menu_button("On-Call", |ui| {
                                         if self.disk_script_enabled
                                             && ui
@@ -46379,6 +48515,40 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                                 .clicked()
                                         {
                                             open_disk_script = true;
+                                            ui.close();
+                                        }
+                                        if self.agent_remediation_enabled
+                                            && ui
+                                                .selectable_label(false, "Fix Missing Agent Info")
+                                                .on_hover_text(
+                                                    "Answer the Missing-*-Info alerts: reinstall \
+                                                     CrowdStrike and/or Qualys on one or more \
+                                                     instances over SSM, and/or deploy Node \
+                                                     Exporter and Filebeat with Ansible from a \
+                                                     bastion. \
+                                                     Dry run checks and changes nothing. The \
+                                                     detailed log is under Logs -> Sources -> \
+                                                     Missing Agent Info.",
+                                                )
+                                                .clicked()
+                                        {
+                                            open_agent_rem = true;
+                                            ui.close();
+                                        }
+                                        if self.agent_remediation_enabled
+                                            && ui
+                                                .selectable_label(false, "Ansible Deploy")
+                                                .on_hover_text(
+                                                    "Run any playbook from the CatalystDevOps \
+                                                     ansible directory on the hosts you choose, \
+                                                     from a bastion: you enter the playbook's \
+                                                     yaml name. Dry run is ansible --check \
+                                                     --diff. The log is under Logs -> Sources -> \
+                                                     Missing Agent Info.",
+                                                )
+                                                .clicked()
+                                        {
+                                            open_ansible_deploy = true;
                                             ui.close();
                                         }
                                         if self.vault_health_enabled
@@ -46398,11 +48568,11 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                         }
                                     });
                                     // Closing the submenu leaves this list open.
-                                    if open_vault_health || open_disk_script {
+                                    if open_vault_health || open_disk_script || open_agent_rem || open_ansible_deploy {
                                         ui.close();
                                     }
                                 }
-                                if self.vault_health_enabled || self.disk_script_enabled {
+                                if self.vault_health_enabled || self.disk_script_enabled || self.agent_remediation_enabled {
                                     ui.separator();
                                 }
                                 if ui
@@ -46645,6 +48815,12 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         }
                         if open_disk_script {
                             self.open_disk_script_dialog();
+                        }
+                        if open_agent_rem {
+                            self.open_agent_rem_dialog();
+                        }
+                        if open_ansible_deploy {
+                            self.open_ansible_deploy_dialog();
                         }
                         if open_cassandra {
                             self.open_cassandra_dialog();
@@ -54555,6 +56731,24 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 .collect();
         }
         filtered
+    }
+
+    /// The bastions the Ansible deploys can log in to: whatever either
+    /// configured bastion filter matches (`primary_bastion_filter`, normally
+    /// the bastions, and `secondary_bastion_filter`, normally the deploy
+    /// servers), each box once.
+    fn node_bastion_candidates(
+        instances: &[(String, String)],
+        primary_filter: &str,
+        secondary_filter: &str,
+    ) -> Vec<(String, String)> {
+        let mut out = bastion_candidates(instances, primary_filter);
+        for c in bastion_candidates(instances, secondary_filter) {
+            if !out.iter().any(|(id, _)| *id == c.0) {
+                out.push(c);
+            }
+        }
+        out
     }
 
     /// How long the green "Vault Health Check - Healthy" notice stays up.
@@ -66910,7 +69104,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
 
         #[test]
         fn ticking_reaper_down_narrows_the_log_to_that_script() {
-            let only_reaper = OnCallFilters { reaper_down: true, pingdom: false, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false };
+            let only_reaper = OnCallFilters { reaper_down: true, pingdom: false, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false, agent_remediation: false };
             assert!(only_reaper.any());
             assert!(only_reaper.includes(LogSource::ReaperDown));
             assert!(!only_reaper.includes(LogSource::App));
@@ -66921,7 +69115,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             // The popup shuts as soon as it is used, so without this the only
             // evidence that most of the log is being hidden is the log being
             // short — which reads as the app having stopped logging.
-            assert_eq!(OnCallFilters { reaper_down: true, pingdom: false, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false }.label(), "Sources: Reaper Down");
+            assert_eq!(OnCallFilters { reaper_down: true, pingdom: false, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false, agent_remediation: false }.label(), "Sources: Reaper Down");
         }
 
         #[test]
@@ -66942,7 +69136,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
 
             // And that tag is what the dropdown filters on — asserted through
             // the same predicate the panel uses, not a reimplementation of it.
-            let only_reaper = OnCallFilters { reaper_down: true, pingdom: false, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false };
+            let only_reaper = OnCallFilters { reaper_down: true, pingdom: false, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false, agent_remediation: false };
             let kept: Vec<&str> = app
                 .logs
                 .iter()
@@ -66957,7 +69151,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             // The two filters are independent and both on screen. A DEBUG
             // reaper line with DEBUG unticked stays hidden, the same as any
             // other DEBUG line.
-            let only_reaper = OnCallFilters { reaper_down: true, pingdom: false, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false };
+            let only_reaper = OnCallFilters { reaper_down: true, pingdom: false, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false, agent_remediation: false };
             let mut levels = LogFilters::default();
             levels.set_verbosity_low();
             assert!(!levels.includes(LogLevel::Debug));
@@ -70004,7 +72198,7 @@ drwxr-xr-x 5 user user 4096 Jan 10 12:00 ..
 
         #[test]
         fn the_on_call_filter_can_narrow_the_log_to_pingdom() {
-            let only_pingdom = OnCallFilters { reaper_down: false, pingdom: true, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false };
+            let only_pingdom = OnCallFilters { reaper_down: false, pingdom: true, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false, agent_remediation: false };
             assert!(only_pingdom.includes(LogSource::Pingdom));
             assert!(!only_pingdom.includes(LogSource::ReaperDown));
             assert!(!only_pingdom.includes(LogSource::App));
@@ -70014,7 +72208,7 @@ drwxr-xr-x 5 user user 4096 Jan 10 12:00 ..
         #[test]
         fn nothing_ticked_still_shows_the_pingdom_lines() {
             // A dropdown nobody opens must not remove anything from view.
-            let none = OnCallFilters { reaper_down: false, pingdom: false, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false };
+            let none = OnCallFilters { reaper_down: false, pingdom: false, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false, agent_remediation: false };
             assert!(none.includes(LogSource::Pingdom));
             assert!(none.includes(LogSource::ReaperDown));
             assert!(none.includes(LogSource::App));
@@ -70023,7 +72217,7 @@ drwxr-xr-x 5 user user 4096 Jan 10 12:00 ..
 
         #[test]
         fn both_ticked_shows_both_and_says_so() {
-            let both = OnCallFilters { reaper_down: true, pingdom: true, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false };
+            let both = OnCallFilters { reaper_down: true, pingdom: true, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false, agent_remediation: false };
             assert!(both.includes(LogSource::Pingdom));
             assert!(both.includes(LogSource::ReaperDown));
             assert!(!both.includes(LogSource::App));
@@ -77964,6 +80158,8 @@ fed_expire = 4000000000
                 env_label: env.map(str::to_uppercase).unwrap_or_else(|| profile.to_string()),
                 id: id.into(),
                 name: name.into(),
+                dns: String::new(),
+                application: String::new(),
             }
         }
 
@@ -78051,6 +80247,286 @@ fed_expire = 4000000000
             let wild = LogVisibility::for_user(&features, "bconrad");
             assert!(!wild.shows(LogSource::DiskGrow), "'*' is not honoured");
         }
+
+        #[test]
+        fn the_agent_remediation_source_is_filterable_and_gated_by_its_own_list() {
+            let only = OnCallFilters { agent_remediation: true, ..Default::default() };
+            assert!(only.includes(LogSource::AgentRemediation));
+            assert!(!only.includes(LogSource::DiskGrow));
+            assert_eq!(only.label(), "Sources: Missing Agent Info");
+            let mut features = ec2_manager::features::Features::default();
+            features.agent_remediation.allowed_users = vec!["bconrad".to_string()];
+            let vis = LogVisibility::for_user(&features, "bconrad");
+            assert!(vis.shows(LogSource::AgentRemediation) && vis.any_source());
+            let stranger = LogVisibility::for_user(&features, "someone-else");
+            assert!(!stranger.shows(LogSource::AgentRemediation));
+            features.agent_remediation.allowed_users = vec!["*".to_string()];
+            let wild = LogVisibility::for_user(&features, "bconrad");
+            assert!(!wild.shows(LogSource::AgentRemediation), "'*' is not honoured");
+        }
+
+        fn node_info(dns: Option<&str>, app: Option<&str>, env: Option<&str>) -> NodeInstanceInfo {
+            NodeInstanceInfo {
+                private_dns: dns.map(str::to_string),
+                application: app.map(str::to_string),
+                env: env.map(str::to_string),
+            }
+        }
+
+        #[test]
+        fn node_exporter_targets_resolve_an_instance_to_its_group_and_dns_name() {
+            use ec2_manager::ansible_deploy::TargetKind;
+            let lookup = |id: &str| match id {
+                "i-1" => Some(node_info(Some("ip-10-1-1-1.ec2.internal."), Some("cassandra"), Some("CI"))),
+                "i-2" => Some(node_info(Some("ip-10-1-1-2.ec2.internal"), Some("cassandra"), Some("ci"))),
+                "i-3" => Some(node_info(Some("ip-10-1-1-3.ec2.internal"), Some("kafka"), None)),
+                "i-nodns" => Some(node_info(None, Some("kafka"), Some("ci"))),
+                "i-noapp" => Some(node_info(Some("ip-10-1-1-4.ec2.internal"), None, Some("ci"))),
+                "i-other" => Some(node_info(Some("ip-10-9-9-9.ec2.internal"), Some("kafka"), Some("prod"))),
+                _ => None,
+            };
+            let t = node_exporter_targets(TargetKind::InstanceId, "i-1, i-2 i-1", &[], "ci", &lookup).unwrap();
+            assert_eq!(t.groups, vec!["cassandra"], "one group however many hosts");
+            assert_eq!(
+                t.limit,
+                vec!["ip-10-1-1-1.ec2.internal", "ip-10-1-1-2.ec2.internal"],
+                "the trailing dot goes and a repeated id is one host"
+            );
+            let t = node_exporter_targets(TargetKind::InstanceId, "i-1 i-3", &[], "ci", &lookup).unwrap();
+            assert_eq!(t.groups, vec!["cassandra", "kafka"]);
+            // A blank box uses the hosts chosen above.
+            let t = node_exporter_targets(TargetKind::InstanceId, "  ", &["i-3".to_string()], "ci", &lookup).unwrap();
+            assert_eq!(t.limit, vec!["ip-10-1-1-3.ec2.internal"], "an untagged env is not refused");
+            assert!(node_exporter_targets(TargetKind::InstanceId, "", &[], "ci", &lookup).is_err());
+            // Anything ansible would match nothing for is refused, naming it.
+            for (id, needle) in [
+                ("i-nope", "not in the loaded inventory"),
+                ("i-nodns", "no private DNS"),
+                ("i-noapp", "no ApplicationName"),
+                ("i-other", "not ci"),
+            ] {
+                let err = node_exporter_targets(TargetKind::InstanceId, id, &[], "ci", &lookup).unwrap_err();
+                assert!(err.contains(id) && err.contains(needle), "{err}");
+            }
+        }
+
+        #[test]
+        fn a_row_offers_application_name_only_when_the_search_found_instances() {
+            let mut a = agent_rem_candidate("p1", "i-0aaa1111", Some("srct"), "cassandra-001");
+            a.application = "cassandra".to_string();
+            let mut b = agent_rem_candidate("p1", "i-0bbb2222", Some("srct"), "cassandra-002");
+            b.application = "cassandra".to_string();
+            let mut c = agent_rem_candidate("p1", "i-0ccc3333", Some("srct"), "kafka-001");
+            c.application = "kafka".to_string();
+            let mut untagged = agent_rem_candidate("p1", "i-0ddd4444", Some("srct"), "mystery");
+            untagged.application = String::new();
+            let opts = agent_rem_app_options(&[a.clone(), b, c, untagged]);
+            let names: Vec<&str> = opts.iter().map(|o| o.app.as_str()).collect();
+            assert_eq!(names, vec!["cassandra", "kafka"], "one per application, untagged boxes offer none");
+            assert!(agent_rem_app_options(&[]).is_empty(), "no instances, no ApplicationName choice");
+            // The same application in two environments is two choices.
+            let mut other = a;
+            other.env = Some("ci".to_string());
+            other.env_label = "CI".to_string();
+            assert_eq!(agent_rem_app_options(&[other, opts_first(&opts)]).len(), 2);
+        }
+
+        fn opts_first(opts: &[AppSel]) -> DiskScriptCandidate {
+            let o = &opts[0];
+            let mut c = agent_rem_candidate(&o.profile_id, "i-0eee5555", o.env.as_deref(), "x");
+            c.application = o.app.clone();
+            c
+        }
+
+        #[test]
+        fn a_whole_group_and_named_hosts_make_one_union_limit() {
+            use ec2_manager::ansible_deploy::TargetKind;
+            let lookup = |id: &str| match id {
+                "i-1" => Some(node_info(Some("ip-10-1-1-1.ec2.internal"), Some("kafka"), Some("ci"))),
+                _ => None,
+            };
+            // Only a group: every host in it, no limit.
+            let t = node_exporter_targets_with_apps(
+                TargetKind::InstanceId, "", &[], &["cassandra".to_string()], "ci", &lookup,
+            )
+            .unwrap();
+            assert_eq!(t.groups, vec!["cassandra"]);
+            assert!(t.limit.is_empty() && t.hosts == 0 && t.whole == vec!["cassandra"]);
+            // A group plus a named host from another group: both, and nothing else.
+            let t = node_exporter_targets_with_apps(
+                TargetKind::InstanceId, "", &["i-1".to_string()], &["cassandra".to_string()], "ci", &lookup,
+            )
+            .unwrap();
+            assert_eq!(t.groups, vec!["kafka", "cassandra"]);
+            assert_eq!(t.limit, vec!["ip-10-1-1-1.ec2.internal", "cassandra"]);
+            assert_eq!(t.hosts, 1);
+            // Nothing at all is still refused.
+            assert!(node_exporter_targets_with_apps(TargetKind::InstanceId, "", &[], &[], "ci", &lookup).is_err());
+        }
+
+        #[test]
+        fn node_exporter_targets_by_application_name_run_the_whole_group() {
+            use ec2_manager::ansible_deploy::TargetKind;
+            let lookup = |_: &str| -> Option<NodeInstanceInfo> { panic!("no lookup for a group name") };
+            let t = node_exporter_targets(TargetKind::ApplicationName, "cassandra, kafka cassandra", &[], "ci", &lookup)
+                .unwrap();
+            assert_eq!(t.groups, vec!["cassandra", "kafka"]);
+            assert!(t.limit.is_empty(), "no limit: every host in the group");
+            assert!(node_exporter_targets(TargetKind::ApplicationName, " ", &["i-1".into()], "ci", &lookup).is_err());
+        }
+
+        #[test]
+        fn the_node_exporter_run_never_logs_the_password_and_logs_in_first() {
+            let src = disk_grow_prod_src();
+            let finish = method_body(src, "fn finish_agent_rem_node_job(");
+            assert!(finish.contains("ad::redact("), "the terminal text is masked before it is logged");
+            assert!(!finish.contains("vault_password"));
+            let start = method_body(src, "fn start_agent_rem_node_run(");
+            assert!(start.contains("steps.insert(1, PREP_STEP_SENTINEL"), "re-prepare the shell after sudo su");
+            assert!(start.contains("script_env_auth_warning"), "expired credentials are refused");
+            assert!(start.contains("self.pending_script_runs.is_empty()"), "one Scripts run at a time");
+            assert!(start.contains("password_b64"), "the encoded form is masked too");
+            for line in start.lines().filter(|l| l.contains("log_agent_remediation")) {
+                assert!(!line.contains("vault_password"), "{line}");
+            }
+            let render = method_body(src, "fn render_agent_rem_dialog(");
+            assert!(render.contains(".password(true)"), "the password box is masked");
+            assert!(render.contains("req.validate()"), "the request is validated before Run enables");
+        }
+
+        fn agent_rem_candidate(
+            profile: &str,
+            id: &str,
+            env: Option<&str>,
+            name: &str,
+        ) -> DiskScriptCandidate {
+            DiskScriptCandidate {
+                profile_id: profile.to_string(),
+                env: env.map(str::to_string),
+                env_label: env.unwrap_or("acct").to_uppercase(),
+                id: id.to_string(),
+                name: name.to_string(),
+                dns: format!("ip-10-0-0-{}.ec2.internal", id.len()),
+                application: name.split('-').next().unwrap_or_default().to_string(),
+            }
+        }
+
+        #[test]
+        fn a_host_row_also_matches_by_dns_name_or_application_name() {
+            let all = vec![
+                agent_rem_candidate("p1", "i-0aaa1111", Some("dev1"), "cassandra-001"),
+                agent_rem_candidate("p1", "i-0bbb2222", Some("dev1"), "kafka-001"),
+            ];
+            assert_eq!(agent_rem_matches(&all, None, "ip-10-0-0-10.ec2").len(), 2, "by DNS name");
+            assert_eq!(agent_rem_matches(&all, None, "CASSANDRA").len(), 1, "by ApplicationName");
+            assert_eq!(agent_rem_matches(&all, None, "kafka")[0].id, "i-0bbb2222");
+            assert!(agent_rem_matches(&all, None, "zookeeper").is_empty());
+        }
+
+        #[test]
+        fn the_node_bastion_list_takes_both_configured_filters_without_repeats() {
+            let inst = |id: &str, name: &str| (id.to_string(), name.to_string());
+            let all = vec![
+                inst("i-1", "nv-ucd-ci-catalyst-bastion"),
+                inst("i-2", "nv-ucd-ci-DeployServer"),
+                inst("i-3", "cassandra-001"),
+            ];
+            let got = node_bastion_candidates(&all, "catalyst-bastion", "DeployServer");
+            let ids: Vec<&str> = got.iter().map(|(id, _)| id.as_str()).collect();
+            assert_eq!(ids, vec!["i-1", "i-2"], "a bastion and a deploy server, nothing else");
+            // The same filter twice, or one that matches the other's boxes, is no repeat.
+            let got = node_bastion_candidates(&all, "bastion", "bastion");
+            assert_eq!(got.len(), 1);
+        }
+
+        #[test]
+        fn a_host_row_matches_by_id_or_name_and_an_empty_row_matches_nothing() {
+            let all = vec![
+                agent_rem_candidate("p1", "i-0aaa1111", Some("dev1"), "web-a"),
+                agent_rem_candidate("p1", "i-0bbb2222", Some("dev1"), "db-b"),
+                agent_rem_candidate("p2", "i-0ccc3333", Some("qa1"), "web-c"),
+            ];
+            assert!(agent_rem_matches(&all, None, "").is_empty(), "nothing typed, no account");
+            assert_eq!(agent_rem_matches(&all, None, "web").len(), 2, "by name, across accounts");
+            assert_eq!(agent_rem_matches(&all, None, "I-0BBB2222").len(), 1, "an exact id, any case");
+            assert_eq!(agent_rem_matches(&all, Some(("p1", "dev1")), "").len(), 2, "an account lists its own");
+            assert!(agent_rem_matches(&all, Some(("p2", "dev1")), "").is_empty());
+            assert_eq!(agent_rem_matches(&all, Some(("p1", "dev1")), "web").len(), 1);
+        }
+
+        #[test]
+        fn a_host_row_settles_on_one_instance_only() {
+            let all = vec![
+                agent_rem_candidate("p1", "i-0aaa1111", Some("dev1"), "web-a"),
+                agent_rem_candidate("p2", "i-0ccc3333", Some("qa1"), "web-c"),
+            ];
+            let many = agent_rem_matches(&all, None, "web");
+            assert!(agent_rem_selected(&many, &None).is_none(), "two matches need a pick");
+            let pick = Some(("p2".to_string(), "i-0ccc3333".to_string()));
+            assert_eq!(agent_rem_selected(&many, &pick).unwrap().id, "i-0ccc3333");
+            let stale = Some(("p1".to_string(), "i-0zzz9999".to_string()));
+            assert!(agent_rem_selected(&many, &stale).is_none(), "a pick no longer offered");
+            let one = agent_rem_matches(&all, None, "web-a");
+            assert_eq!(agent_rem_selected(&one, &None).unwrap().id, "i-0aaa1111");
+        }
+
+        #[test]
+        fn the_agent_remediation_report_counts_successes() {
+            let results = vec![
+                AgentRemResult {
+                    instance_id: "i-1".into(),
+                    label: "i-1 - DEV1".into(),
+                    state: AgentRemState::Succeeded("CrowdStrike SUCCESS".into()),
+                },
+                AgentRemResult {
+                    instance_id: "i-2".into(),
+                    label: "i-2 - DEV1".into(),
+                    state: AgentRemState::Failed("Qualys FAILED".into()),
+                },
+            ];
+            let text = agent_rem_report_text(&results);
+            assert!(text.starts_with("1 of 2 item(s) succeeded"));
+            assert!(text.contains("OK  i-1 - DEV1: CrowdStrike SUCCESS"));
+            assert!(text.contains("FAILED  i-2 - DEV1: Qualys FAILED"));
+        }
+
+        #[test]
+        fn the_agent_remediation_worker_reads_a_failed_commands_output() {
+            let body = disk_grow_fn_body(disk_grow_prod_src(), "fn run_agent_remediation_host(");
+            // `ssm_wait_for_command` returns an error with no output for a
+            // Failed command, and a failed remediation is the one whose
+            // output is wanted.
+            assert!(body.contains("agent_rem_invocation("));
+            assert!(!body.contains("ssm_wait_for_command"));
+            assert!(body.contains("ar::verdict("), "the verdict comes from the parsed output");
+            assert!(body.contains("ar::ssm_online"), "the SSM precheck runs before the send");
+            let precheck = body.find("ar::ssm_online").unwrap();
+            let send = body.find("ssm_send_command(").unwrap();
+            assert!(precheck < send, "precheck first, then send");
+        }
+
+        #[test]
+        fn the_agent_remediation_dialog_rechecks_its_gate_and_needs_the_tick() {
+            let src = disk_grow_prod_src();
+            let render = method_body(src, "fn render_agent_rem_dialog(");
+            assert!(render.contains("if !self.agent_remediation_enabled"));
+            assert!(
+                render.contains("(dlg.dry_run || dlg.confirm)"),
+                "a real run needs the separate tick"
+            );
+            let start = method_body(src, "fn start_agent_rem_run(");
+            assert!(start.contains("if !self.agent_remediation_enabled"));
+            assert!(
+                !start.contains("dlg.confirm = false"),
+                "the tick stays shown while the run is going"
+            );
+            assert!(
+                render.contains("dlg.was_busy && !busy") && render.contains("dlg.confirm = false"),
+                "one tick buys one run: it is spent when the run ends"
+            );
+            assert!(start.contains("Mode::Live"), "live mode only");
+        }
+
     }
 }
 

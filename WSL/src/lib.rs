@@ -1,5 +1,7 @@
 pub mod accounts;
+pub mod agent_remediation;
 pub mod alerts;
+pub mod ansible_deploy;
 pub mod asg;
 pub mod atlassian_http;
 pub mod aws_cli;
