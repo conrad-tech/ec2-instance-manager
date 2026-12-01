@@ -2412,6 +2412,255 @@ mod gui {
         targets_desc: String,
     }
 
+    // ---- The node-exporter watcher's playbook batch driver -----------------
+    //
+    // The poll thread sends `NodeExporterEvent::DeployBatch`; the main thread
+    // runs it in a bastion tab exactly as Fix Missing Agent Info does (same
+    // request, same steps, same markers, same stuck rules) and answers
+    // `NodeExporterReply::BatchDone`. The vault password is read here, per
+    // batch, and reaches nothing but that tab.
+
+    /// How long a batch's fresh session may take to appear before the batch
+    /// is a failed attempt, as the manual path's "never opened".
+    const NE_BATCH_OPEN_WAIT: Duration = Duration::from_secs(90);
+
+    /// What a batch is planned from: plain data, so every refusal is decided
+    /// by a tested function rather than inside the UI.
+    struct NeBatchInputs<'a> {
+        /// Whitelisted ApplicationName from the alert.
+        app: &'a str,
+        /// Whitelisted MMODAL_ENV from the alert.
+        env: &'a str,
+        ids: &'a [String],
+        /// `jsm_auth::ansible_vault_password`; `None` or blank refuses.
+        vault_password: Option<String>,
+        /// The environment's saved primary bastion.
+        saved_primary: Option<String>,
+        /// Running instances in the environment, `(id, name)`.
+        env_instances: &'a [(String, String)],
+        /// Bastion login: `sudo su - <this>`, as the manual path resolves it.
+        login_user: String,
+        lookup: &'a dyn Fn(&str) -> Option<NodeInstanceInfo>,
+    }
+
+    /// A batch ready to run.
+    struct NeBatchPlan {
+        request: ec2_manager::ansible_deploy::DeployRequest,
+        bastion_id: String,
+        /// The bastion's name, or its id when it has none.
+        bastion_label: String,
+        hosts: usize,
+    }
+
+    /// Hand-written so the vault password can never reach a Debug string
+    /// (`DeployRequest`'s own derive prints it).
+    impl std::fmt::Debug for NeBatchPlan {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("NeBatchPlan")
+                .field("playbook", &self.request.playbook)
+                .field("login_user", &self.request.login_user)
+                .field("env", &self.request.env)
+                .field("groups", &self.request.groups)
+                .field("limit", &self.request.limit)
+                .field("bastion_id", &self.bastion_id)
+                .field("hosts", &self.hosts)
+                .finish_non_exhaustive()
+        }
+    }
+
+    /// Plan one batch, or say why it cannot run. Checked in this order: the
+    /// vault credential (named by its target, never its value), the saved
+    /// primary bastion and that it is running in the environment, then the
+    /// hosts, resolved exactly as Fix Missing Agent Info resolves instance
+    /// ids (`node_exporter_targets_with_apps`): private DNS for `--limit`,
+    /// the `ApplicationName` tag for `-e host=`. Every host must carry the
+    /// alert's app, or the run could reach a group nobody asked about.
+    fn ne_plan_batch(i: &NeBatchInputs) -> std::result::Result<NeBatchPlan, String> {
+        use ec2_manager::ansible_deploy as ad;
+        let env_upper = i.env.trim().to_ascii_uppercase();
+        let Some(password) = i.vault_password.clone().filter(|p| !p.is_empty()) else {
+            let target = ec2_manager::jsm_auth::ansible_credential_target(i.env)
+                .unwrap_or_else(|| format!("ec2_manager/ansible_{env_upper}"));
+            return Err(format!(
+                "no Ansible vault password for {env_upper}: store it in Credential Manager as \
+                 {target} or set ANSIBLE_VAULT_PASSWORD_{env_upper}"
+            ));
+        };
+        let Some(bastion_id) = i
+            .saved_primary
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+        else {
+            return Err(format!(
+                "no saved primary bastion for {env_upper}: pick one in a Scripts dialog for \
+                 that environment"
+            ));
+        };
+        let Some((_, name)) = i.env_instances.iter().find(|(id, _)| id == bastion_id) else {
+            return Err(format!(
+                "the saved primary bastion {bastion_id} is not a running instance in {env_upper} \
+                 (is the account's inventory loaded?)"
+            ));
+        };
+        if i.ids.is_empty() {
+            return Err("the batch names no instance".to_string());
+        }
+        let targets = node_exporter_targets_with_apps(
+            ad::TargetKind::InstanceId,
+            "",
+            i.ids,
+            &[],
+            i.env,
+            i.lookup,
+        )?;
+        if let Some(other) = targets
+            .groups
+            .iter()
+            .find(|g| !g.trim().eq_ignore_ascii_case(i.app.trim()))
+        {
+            return Err(format!(
+                "a host in the batch is tagged ApplicationName {other}, not {}",
+                i.app
+            ));
+        }
+        let name = name.trim();
+        let request = ad::DeployRequest {
+            playbook: ad::NODE_EXPORTER_PLAYBOOK.to_string(),
+            login_user: i.login_user.trim().to_string(),
+            ansible_dir: ad::default_ansible_dir(),
+            env: i.env.trim().to_string(),
+            inventory: String::new(),
+            key_path: ad::default_key_path(if name.is_empty() { bastion_id } else { name }),
+            vault_password: password,
+            groups: targets.groups.clone(),
+            limit: targets.limit.clone(),
+            check: false,
+        };
+        request.validate()?;
+        Ok(NeBatchPlan {
+            request,
+            bastion_id: bastion_id.to_string(),
+            bastion_label: if name.is_empty() { bastion_id.to_string() } else { name.to_string() },
+            hosts: targets.hosts,
+        })
+    }
+
+    /// The lines typed for one batch, from `ansible_deploy::steps_many`. A
+    /// fresh tab logs in and re-preps (as `start_agent_rem_node_run` does);
+    /// a tab `reused` after a batch that reached its done marker is already
+    /// sitting at the login's shell, so the `sudo su -` is dropped rather
+    /// than nested.
+    fn ne_batch_steps(
+        req: &ec2_manager::ansible_deploy::DeployRequest,
+        nonce: &str,
+        reused: bool,
+    ) -> std::result::Result<Vec<String>, String> {
+        let mut steps =
+            ec2_manager::ansible_deploy::steps_many(&[(req.clone(), nonce.to_string())])?;
+        if reused {
+            if steps.first().is_some_and(|s| s.starts_with("sudo su - ")) {
+                steps.remove(0);
+            }
+        } else {
+            steps.insert(1, PREP_STEP_SENTINEL.to_string());
+        }
+        Ok(steps)
+    }
+
+    /// What one look at a batch's tab decided.
+    enum NeBatchStep {
+        /// Still going (or still opening).
+        Wait,
+        /// Ended: `clean` is `deploy_verdict(..).is_success()` and is the
+        /// reply. `reusable` = the run reached its done marker, so the shell
+        /// is back at the login and the next batch may use the tab.
+        Finished { clean: bool, reason: String, reusable: bool },
+        /// Never started: Ctrl+C and unset the password, then a failed
+        /// attempt (exactly as the manual path does).
+        Cancel(String),
+    }
+
+    /// One look at a batch: `text` is the tab's whole buffer (`None` when
+    /// the tab is not there), `seen` whether it ever was. The done marker is
+    /// the only way a batch ends clean; nothing is answered before it, a
+    /// closed tab, a stuck run, or the hour cap.
+    fn ne_batch_step(
+        text: Option<&str>,
+        nonce: &str,
+        seen: bool,
+        progress: &ec2_manager::ansible_deploy::JobProgress,
+    ) -> NeBatchStep {
+        use ec2_manager::ansible_deploy as ad;
+        let Some(text) = text else {
+            if seen {
+                return NeBatchStep::Finished {
+                    clean: false,
+                    reason: "the bastion tab was closed before the run reported".to_string(),
+                    reusable: false,
+                };
+            }
+            if progress.since_run_start > NE_BATCH_OPEN_WAIT {
+                return NeBatchStep::Finished {
+                    clean: false,
+                    reason: "the bastion session never opened".to_string(),
+                    reusable: false,
+                };
+            }
+            return NeBatchStep::Wait;
+        };
+        if ad::done_rc(text, nonce).is_some() {
+            let verdict = ad::deploy_verdict(text, nonce);
+            let reason = match &verdict {
+                ad::DeployVerdict::Succeeded { hosts, changed } => {
+                    format!("{hosts} host(s) in the recap, {changed} change(s)")
+                }
+                ad::DeployVerdict::Failed(m) | ad::DeployVerdict::Unconfirmed(m) => m.clone(),
+            };
+            return NeBatchStep::Finished { clean: verdict.is_success(), reason, reusable: true };
+        }
+        if let Some(stuck) = ad::stuck_reason(progress) {
+            return match stuck {
+                ad::Stuck::NeverStarted(m) => NeBatchStep::Cancel(m),
+                ad::Stuck::Silent(m) => NeBatchStep::Finished { clean: false, reason: m, reusable: false },
+            };
+        }
+        if progress.since_run_start > AGENT_REM_NODE_CAP {
+            return NeBatchStep::Finished {
+                clean: false,
+                reason: format!(
+                    "no result after {} minutes; check the bastion tab",
+                    AGENT_REM_NODE_CAP.as_secs() / 60
+                ),
+                reusable: false,
+            };
+        }
+        NeBatchStep::Wait
+    }
+
+    /// A batch running in a bastion tab. No Debug: `secrets` is kept only to
+    /// redact what is logged.
+    struct NeBatchJob {
+        key: String,
+        generation: u64,
+        alert_id: String,
+        attempt: u32,
+        tab_id: u64,
+        nonce: String,
+        /// The password and its base64 form (what the tab was sent).
+        secrets: Vec<String>,
+        started_at: Instant,
+        last_poll: Instant,
+        /// The tab has existed at least once.
+        seen: bool,
+        /// When the script worker reported every line typed.
+        sent_at: Option<Instant>,
+        /// START marker seen (sticky; it can scroll out).
+        started: bool,
+        last_hash: u64,
+        last_output_at: Instant,
+    }
+
     /// Modal state for Scripts -> On-Call -> Fix Missing Agent Info.
     struct AgentRemDialog {
         hosts: Vec<AgentRemHost>,
@@ -13289,6 +13538,12 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         /// Set in `App::new` when the gate armed the watcher; taken (once) by
         /// `start_node_exporter_watcher`.
         node_exporter_start: Option<NodeExporterStart>,
+        /// node-exporter playbook batches running in bastion tabs, keyed by
+        /// the batch's generation (`poll_node_exporter_batches`).
+        node_exporter_batches: HashMap<u64, NeBatchJob>,
+        /// Per incident key, the tab whose last batch reached its done
+        /// marker: the incident's retry and later batches reuse it.
+        node_exporter_tabs: HashMap<String, u64>,
         /// Finished remediations waiting on a notifier: the outcome code
         /// (`RE-F`/`RE-N`/`RE-K`/`RE-C`) and the alert's `createdAt`.
         /// Nothing reads this yet — wiring it to a send path is a separate,
@@ -14172,6 +14427,8 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 disk_grow,
                 node_exporter: None,
                 node_exporter_start,
+                node_exporter_batches: HashMap::new(),
+                node_exporter_tabs: HashMap::new(),
                 instance_age_notice: None,
                 instance_age_protected_lines: Vec::new(),
                 protected_alerts: std::collections::HashMap::new(),
@@ -22986,9 +23243,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         /// on its own thread; a `DeployBatch` is the one request it makes of
         /// the main thread.
         ///
-        /// The playbook driver arrives with Task 7; until then a batch is
-        /// answered `clean: false` at once: the watcher then retries it once
-        /// and escalates, rather than waiting on a deploy that never runs.
+        /// A batch the driver cannot start (no vault credential, no saved
+        /// bastion, a tab that cannot open) is answered `clean: false` here;
+        /// one it starts is answered by `poll_node_exporter_batches`.
         fn poll_node_exporter_events(&mut self) {
             let Some(rt) = &self.node_exporter else { return };
             let events: Vec<NodeExporterEvent> = rt.rx.try_iter().collect();
@@ -22999,15 +23256,25 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         self.log_node_exporter(level, message)
                     }
                     NodeExporterEvent::DeployBatch { key, alert_id, ids, subject, app, env, attempt, generation } => {
-                        self.log_node_exporter(
-                            LogLevel::Error,
-                            format!(
-                                "node exporter: {alert_id} — cannot deploy to {} ({app} in {env},                                  {}, attempt {attempt}): no playbook driver in this build;                                  reporting the batch as failed",
-                                ids.join(", "),
-                                subject.region
-                            ),
-                        );
-                        let _ = reply_tx.send(NodeExporterReply::BatchDone { key, generation, clean: false });
+                        // Started: `poll_node_exporter_batches` answers it.
+                        // Refused: answered here, once, not clean.
+                        match self.start_node_exporter_batch(
+                            &key, &alert_id, &ids, &subject, &app, &env, attempt, generation,
+                        ) {
+                            Ok(()) => {}
+                            Err(why) => {
+                                self.log_node_exporter(
+                                    LogLevel::Warn,
+                                    format!(
+                                        "node exporter: {alert_id} — batch (attempt {attempt}) of \
+                                         {} host(s) of {app} in {env} not run: {why}; reporting \
+                                         it as a failed attempt",
+                                        ids.len()
+                                    ),
+                                );
+                                let _ = reply_tx.send(NodeExporterReply::BatchDone { key, generation, clean: false });
+                            }
+                        }
                     }
                     NodeExporterEvent::Escalated { alert_id, detail, ok } => {
                         if ok {
@@ -23027,6 +23294,274 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         }
                     }
                 }
+            }
+        }
+
+        /// Start one node-exporter batch in a bastion tab, or say why not
+        /// (the caller then answers the batch `clean: false`). The vault
+        /// password is read here, per batch, and goes only into the typed
+        /// lines and the job's redaction list. The tab is the incident's own:
+        /// reused when its previous batch reached its done marker, otherwise
+        /// a NEW session (`open_bastion_session`), never a tab some other run
+        /// or a person is typing into.
+        #[allow(clippy::too_many_arguments)]
+        fn start_node_exporter_batch(
+            &mut self,
+            key: &str,
+            alert_id: &str,
+            ids: &[String],
+            subject: &ec2_manager::node_exporter_fix::Subject,
+            app: &str,
+            env: &str,
+            attempt: u32,
+            generation: u64,
+        ) -> std::result::Result<(), String> {
+            use ec2_manager::ansible_deploy as ad;
+            if self.node_exporter_batches.values().any(|j| j.key == key) {
+                return Err("a batch for this incident is still running".to_string());
+            }
+            let account = subject.account_number.trim();
+            let profile_id = self
+                .profile_id_for_account(account)
+                .ok_or_else(|| format!("account {account} has no configured profile"))?;
+            if !self.profile_inventory_cache.contains_key(&profile_id) {
+                return Err(format!(
+                    "the inventory for account {account} is not loaded, so neither the bastion \
+                     nor the hosts can be found"
+                ));
+            }
+            if let Some(why) = self.script_env_auth_warning(&profile_id) {
+                return Err(why);
+            }
+            let env_instances = self.env_instances(&profile_id, env);
+            let login_user = self
+                .config
+                .person_login(&profile_id, env)
+                .unwrap_or_else(|| self.config.resolve_ssh_user(&profile_id, env));
+            let saved_primary = self.config.bastion_selection(&profile_id, env).map(|(p, _)| p);
+            let plan = {
+                let cache = &self.profile_inventory_cache;
+                let lookup = |id: &str| -> Option<NodeInstanceInfo> {
+                    cache
+                        .get(&profile_id)
+                        .and_then(|(inv, _)| inv.instances.iter().find(|i| i.instance_id == id))
+                        .map(|i| NodeInstanceInfo {
+                            private_dns: i.private_dns.clone(),
+                            application: i.tags.get("ApplicationName").cloned(),
+                            env: instance_env(i),
+                        })
+                };
+                ne_plan_batch(&NeBatchInputs {
+                    app,
+                    env,
+                    ids,
+                    vault_password: ec2_manager::jsm_auth::ansible_vault_password(env),
+                    saved_primary,
+                    env_instances: &env_instances,
+                    login_user,
+                    lookup: &lookup,
+                })?
+            };
+            // The incident's own tab, if its last batch ended at the login's
+            // shell, the session is still up and it is still on that bastion.
+            let reuse = self.node_exporter_tabs.remove(key).filter(|t| {
+                self.pty_sessions.contains_key(t)
+                    && self.connections.tabs().iter().any(|c| {
+                        c.id == *t && c.running && c.instance_id == plan.bastion_id
+                    })
+            });
+            let nonce = format!(
+                "ne{generation}x{:x}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or_default()
+            );
+            let steps = ne_batch_steps(&plan.request, &nonce, reuse.is_some())?;
+            let tab_id = match reuse {
+                Some(t) => t,
+                None => self
+                    .open_bastion_session(&plan.bastion_id, &profile_id)
+                    .ok_or_else(|| {
+                        format!("could not open a session to bastion {}", plan.bastion_id)
+                    })?,
+            };
+            self.pending_script_runs.push(PendingScriptRun {
+                tab_id,
+                steps,
+                wait_for_login: reuse.is_none(),
+                spawned: false,
+                label: format!("node exporter {}", plan.bastion_id),
+                queued_at: Instant::now(),
+            });
+            let secrets = vec![
+                plan.request.vault_password.clone(),
+                ad::password_b64(&plan.request.vault_password),
+            ];
+            let login = plan.request.login_user.clone();
+            let now = Instant::now();
+            self.node_exporter_batches.insert(
+                generation,
+                NeBatchJob {
+                    key: key.to_string(),
+                    generation,
+                    alert_id: alert_id.to_string(),
+                    attempt,
+                    tab_id,
+                    nonce,
+                    secrets,
+                    started_at: now,
+                    last_poll: now,
+                    seen: false,
+                    sent_at: None,
+                    started: false,
+                    last_hash: 0,
+                    last_output_at: now,
+                },
+            );
+            self.log_node_exporter(
+                LogLevel::Warn,
+                format!(
+                    "node exporter: {alert_id} — batch (attempt {attempt}): {} on {} host(s) of \
+                     {app} in {env} via bastion {} as {} ({} tab {tab_id})",
+                    ad::NODE_EXPORTER_PLAYBOOK,
+                    plan.hosts,
+                    plan.bastion_label,
+                    login,
+                    if reuse.is_some() { "reusing" } else { "new" }
+                ),
+            );
+            Ok(())
+        }
+
+        /// Called every frame: read each batch's tab and end the batch on its
+        /// done marker (clean = `deploy_verdict(..).is_success()`), a closed
+        /// or never-opened tab, a stuck run, or the hour cap. Only reads and
+        /// one write of the cancel bytes; nothing here blocks.
+        fn poll_node_exporter_batches(&mut self, ctx: &egui::Context) {
+            use ec2_manager::ansible_deploy as ad;
+            if self.node_exporter_batches.is_empty() {
+                return;
+            }
+            ctx.request_repaint_after(AGENT_REM_NODE_POLL);
+            let due: Vec<u64> = self
+                .node_exporter_batches
+                .iter()
+                .filter(|(_, j)| j.last_poll.elapsed() >= AGENT_REM_NODE_POLL)
+                .map(|(g, _)| *g)
+                .collect();
+            for generation in due {
+                let Some((tab_id, nonce)) = self.node_exporter_batches.get_mut(&generation).map(|j| {
+                    j.last_poll = Instant::now();
+                    (j.tab_id, j.nonce.clone())
+                }) else {
+                    continue;
+                };
+                let text = self
+                    .pty_sessions
+                    .get_mut(&tab_id)
+                    .map(|s| full_screen_text(&mut s.parser));
+                let Some(job) = self.node_exporter_batches.get_mut(&generation) else {
+                    continue;
+                };
+                if let Some(t) = &text {
+                    job.seen = true;
+                    let hash = {
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        std::hash::Hash::hash(t, &mut h);
+                        std::hash::Hasher::finish(&h)
+                    };
+                    if job.last_hash != hash {
+                        job.last_hash = hash;
+                        job.last_output_at = Instant::now();
+                    }
+                    if ad::output_after_start(t, &nonce).is_some() {
+                        job.started = true;
+                    }
+                }
+                let progress = ad::JobProgress {
+                    started: job.started,
+                    since_ready: job.sent_at.map(|t| t.elapsed()),
+                    since_run_start: job.started_at.elapsed(),
+                    since_output: job.last_output_at.elapsed(),
+                };
+                match ne_batch_step(text.as_deref(), &nonce, job.seen, &progress) {
+                    NeBatchStep::Wait => {}
+                    NeBatchStep::Finished { clean, reason, reusable } => {
+                        self.end_node_exporter_batch(generation, clean, &reason, reusable);
+                    }
+                    NeBatchStep::Cancel(why) => {
+                        // Nothing legitimate is running: flush what is still
+                        // queued as input and drop the vault password from
+                        // that shell, exactly as the manual path does.
+                        if let Some(session) = self.pty_sessions.get(&tab_id) {
+                            if let Ok(mut w) = session.writer.lock() {
+                                let _ = w
+                                    .write_all(&ad::cancel_unstarted_bytes())
+                                    .and_then(|()| w.flush());
+                            }
+                        }
+                        self.end_node_exporter_batch(generation, false, &why, false);
+                    }
+                }
+            }
+        }
+
+        /// End a batch and answer the poll thread: exactly once, because the
+        /// job is taken out of the map first and an absent job is no reply.
+        /// The reason is redacted before it is logged.
+        fn end_node_exporter_batch(
+            &mut self,
+            generation: u64,
+            clean: bool,
+            reason: &str,
+            reusable: bool,
+        ) {
+            use ec2_manager::ansible_deploy as ad;
+            let Some(job) = self.node_exporter_batches.remove(&generation) else {
+                return;
+            };
+            // A run that never got its worker must not get one later.
+            self.pending_script_runs.retain(|r| r.tab_id != job.tab_id);
+            if reusable {
+                self.node_exporter_tabs.insert(job.key.clone(), job.tab_id);
+            }
+            let secrets: Vec<&str> = job.secrets.iter().map(String::as_str).collect();
+            let reason = ad::redact(reason, &secrets);
+            let (level, verdict) = if clean {
+                (LogLevel::Info, "clean")
+            } else {
+                (LogLevel::Warn, "NOT clean")
+            };
+            self.log_node_exporter(
+                level,
+                format!(
+                    "node exporter: {} — batch (attempt {}) in tab {} ended {verdict}: {reason} \
+                     ({}s)",
+                    job.alert_id,
+                    job.attempt,
+                    job.tab_id,
+                    job.started_at.elapsed().as_secs()
+                ),
+            );
+            let sent = self.node_exporter.as_ref().is_some_and(|rt| {
+                rt.reply_tx
+                    .send(NodeExporterReply::BatchDone {
+                        key: job.key.clone(),
+                        generation: job.generation,
+                        clean,
+                    })
+                    .is_ok()
+            });
+            if !sent {
+                self.log_node_exporter(
+                    LogLevel::Error,
+                    format!(
+                        "node exporter: {} — the watcher is gone; the batch's result was not \
+                         delivered",
+                        job.alert_id
+                    ),
+                );
             }
         }
 
@@ -30745,6 +31280,15 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             }
 
             // Otherwise open a fresh connection in the target environment.
+            self.open_bastion_session(instance_id, env).map(|tab_id| (tab_id, true))
+        }
+
+        /// Open a NEW session tab to `instance_id` in the given environment,
+        /// never reusing one: the half of `ensure_bastion_session` after its
+        /// reuse check. The node-exporter batch driver calls it directly so
+        /// that two incidents on one bastion, or an incident and a person's
+        /// own tab, never type into the same shell.
+        fn open_bastion_session(&mut self, instance_id: &str, env: &str) -> Option<u64> {
             let ctx = self
                 .profile_inventory_cache
                 .get(env)
@@ -30782,7 +31326,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             self.log_info(format!(
                 "script run opened session tab={tab_id} instance={instance_id}"
             ));
-            Some((tab_id, true))
+            Some(tab_id)
         }
 
         /// Dispatch a Scripts action. Create runs immediately; delete first
@@ -31307,6 +31851,19 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 return;
             }
 
+            // A node-exporter batch's session dying is that batch's failed
+            // attempt, not a reason to tear down another Scripts run.
+            let ne_batch = self
+                .node_exporter_batches
+                .iter()
+                .find(|(_, j)| j.tab_id == tab_id)
+                .map(|(g, _)| *g);
+            if let Some(generation) = ne_batch {
+                self.pending_script_runs.retain(|r| r.tab_id != tab_id);
+                self.end_node_exporter_batch(generation, false, &message, false);
+                return;
+            }
+
             let details = self
                 .pty_sessions
                 .get(&tab_id)
@@ -31631,6 +32188,10 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 // here the playbook must start promptly (see `stuck_reason`).
                 if let Some(r) = self.agent_rem_node_run.as_mut().filter(|r| r.tab_id == tab_id) {
                     r.sent_at.get_or_insert_with(Instant::now);
+                }
+                // Likewise for a node-exporter batch in that tab.
+                for j in self.node_exporter_batches.values_mut().filter(|j| j.tab_id == tab_id) {
+                    j.sent_at.get_or_insert_with(Instant::now);
                 }
                 if let Some(run) = self.create_user_run.as_mut() {
                     if tab_id == run.primary_tab {
@@ -48619,6 +49180,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 self.render_agent_rem_dialog(ctx);
                 self.poll_vault_health_run(ctx);
                 self.poll_agent_rem_node_run(ctx);
+                self.poll_node_exporter_batches(ctx);
                 self.expire_vault_health_notice(ctx);
                 self.render_vault_inventory_dialog(ctx);
                 self.poll_cassandra_events();
@@ -83735,6 +84297,322 @@ fed_expire = 4000000000
             assert!(!body.contains("incidents.remove(&key);"), "every end goes through ne_retire");
             let backstop = body.find("no answer from the deploy driver").expect("the backstop");
             assert!(body[backstop..backstop + 800].contains("ne_retire("));
+        }
+
+        // ---- node-exporter batch driver (Task 7) ----
+
+        fn ne_lookup(id: &str) -> Option<NodeInstanceInfo> {
+            let (dns, app, env) = match id {
+                "i-0aaa" => ("ip-10-0-0-1.ec2.internal", "Cassandra", "DEV1"),
+                "i-0bbb" => ("ip-10-0-0-2.ec2.internal", "Cassandra", "DEV1"),
+                "i-0ccc" => ("ip-10-0-0-3.ec2.internal", "Kafka", "DEV1"),
+                "i-0ddd" => ("ip-10-0-0-4.ec2.internal", "Cassandra", "DEV2"),
+                _ => return None,
+            };
+            Some(NodeInstanceInfo {
+                private_dns: Some(dns.to_string()),
+                application: Some(app.to_string()),
+                env: Some(env.to_string()),
+            })
+        }
+
+        fn ne_inputs<'a>(
+            ids: &'a [String],
+            password: Option<&str>,
+            saved_primary: Option<&str>,
+            env_instances: &'a [(String, String)],
+            lookup: &'a dyn Fn(&str) -> Option<NodeInstanceInfo>,
+        ) -> NeBatchInputs<'a> {
+            NeBatchInputs {
+                app: "cassandra",
+                env: "dev1",
+                ids,
+                vault_password: password.map(str::to_string),
+                saved_primary: saved_primary.map(str::to_string),
+                env_instances,
+                login_user: "first.last".to_string(),
+                lookup,
+            }
+        }
+
+        fn ne_bastions() -> Vec<(String, String)> {
+            vec![("i-0b45".to_string(), "nv-dev1-catalyst-bastion".to_string())]
+        }
+
+        fn ne_prod_src() -> &'static str {
+            let whole = include_str!("ec2_manager_gui.rs");
+            &whole[..whole.find("    mod tests {").expect("the test module")]
+        }
+
+        #[test]
+        fn the_batch_run_uses_steps_many_with_limit_and_host_var() {
+            let ids = vec!["i-0aaa".to_string(), "i-0bbb".to_string()];
+            let bastions = ne_bastions();
+            let plan = match ne_plan_batch(&ne_inputs(&ids, Some("s3cret"), Some("i-0b45"), &bastions, &ne_lookup)) {
+                Ok(p) => p,
+                Err(e) => panic!("refused: {e}"),
+            };
+            assert_eq!(plan.bastion_id, "i-0b45");
+            assert_eq!(plan.hosts, 2);
+            let r = &plan.request;
+            assert_eq!(r.playbook, "deploy_node_exporter.yaml");
+            assert_eq!(r.groups, vec!["Cassandra".to_string()], "the tag's own spelling, as the manual path");
+            assert_eq!(r.limit, vec!["ip-10-0-0-1.ec2.internal", "ip-10-0-0-2.ec2.internal"]);
+            assert_eq!(
+                r.key_path,
+                ec2_manager::ansible_deploy::default_key_path("nv-dev1-catalyst-bastion")
+            );
+            assert!(!r.key_path.is_empty());
+            assert_eq!(r.ansible_dir, ec2_manager::ansible_deploy::default_ansible_dir());
+            assert!(!r.check, "a real run, never check mode");
+
+            // A fresh tab: log in, re-prep, then the run.
+            let steps = ne_batch_steps(r, "ne7x1f", false).expect("steps");
+            assert_eq!(steps[0], "sudo su - first.last");
+            assert_eq!(steps[1], PREP_STEP_SENTINEL);
+            let run = steps.last().unwrap();
+            assert!(run.contains("ansible-playbook deploy_node_exporter.yaml"), "{run}");
+            assert!(run.contains("-e host=Cassandra"), "{run}");
+            assert!(
+                run.contains("--limit \"ip-10-0-0-1.ec2.internal,ip-10-0-0-2.ec2.internal\""),
+                "{run}"
+            );
+            assert!(!run.contains("--check"));
+            assert!(steps.iter().all(|s| !s.contains("s3cret")), "only its base64 form is typed");
+
+            // A tab reused after a batch that reached its done marker is
+            // already logged in: no second `sudo su -`, no second prep.
+            let again = ne_batch_steps(r, "ne8x1f", true).expect("steps");
+            assert!(again.iter().all(|s| !s.starts_with("sudo su")), "{again:?}");
+            assert!(!again.contains(&PREP_STEP_SENTINEL.to_string()));
+            assert_eq!(again.last().unwrap(), &steps.last().unwrap().replace("ne7x1f", "ne8x1f"));
+
+            let body = method_body(ne_prod_src(), "fn ne_batch_steps(");
+            assert!(body.contains("steps_many("), "the existing steps machinery");
+        }
+
+        #[test]
+        fn a_batch_refuses_what_it_cannot_aim() {
+            let bastions = ne_bastions();
+            let lookup = &ne_lookup;
+            let refuse = |ids: &[&str], saved: Option<&str>| -> String {
+                let ids: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+                match ne_plan_batch(&ne_inputs(&ids, Some("s3cret"), saved, &bastions, lookup)) {
+                    Ok(_) => panic!("{ids:?} should be refused"),
+                    Err(e) => {
+                        assert!(!e.contains("s3cret"), "{e}");
+                        e
+                    }
+                }
+            };
+            assert!(refuse(&["i-0aaa"], None).contains("no saved primary bastion"));
+            assert!(refuse(&["i-0aaa"], Some("  ")).contains("no saved primary bastion"));
+            assert!(refuse(&["i-0aaa"], Some("i-0gone")).contains("i-0gone"));
+            assert!(refuse(&["i-0zzz"], Some("i-0b45")).contains("not in the loaded inventory"));
+            assert!(refuse(&["i-0ddd"], Some("i-0b45")).contains("DEV2"), "another environment");
+            assert!(refuse(&["i-0aaa", "i-0ccc"], Some("i-0b45")).contains("Kafka"), "another app");
+            assert!(refuse(&[], Some("i-0b45")).contains("instance"));
+        }
+
+        #[test]
+        fn a_missing_vault_credential_refuses_and_replies_not_clean() {
+            let ids = vec!["i-0aaa".to_string()];
+            let bastions = ne_bastions();
+            for missing in [None, Some("")] {
+                let Err(e) = ne_plan_batch(&ne_inputs(&ids, missing, Some("i-0b45"), &bastions, &ne_lookup))
+                else {
+                    panic!("no credential must refuse")
+                };
+                assert!(e.contains("ec2_manager/ansible_DEV1"), "names the credential target: {e}");
+                assert!(e.contains("ANSIBLE_VAULT_PASSWORD_DEV1"), "{e}");
+            }
+            // The credential is checked before anything else: no bastion
+            // either still names the credential first.
+            let Err(e) = ne_plan_batch(&ne_inputs(&ids, None, None, &bastions, &ne_lookup)) else {
+                panic!("refused")
+            };
+            assert!(e.contains("ec2_manager/ansible_DEV1"), "{e}");
+
+            // Every refusal is answered `clean: false` with the batch's own
+            // generation, by the one arm that receives the batch.
+            let drain = method_body(ne_prod_src(), "fn poll_node_exporter_events(");
+            let arm = drain.find("NodeExporterEvent::DeployBatch").expect("the arm");
+            let arm = &drain[arm..];
+            let start = arm.find("self.start_node_exporter_batch(").expect("the driver starts it");
+            let refuse = arm.find("Err(why)").expect("refusal arm");
+            assert!(refuse > start);
+            assert!(arm[refuse..].contains("BatchDone { key, generation, clean: false }"));
+            // The credential is resolved by the driver, never in the drain.
+            assert!(!drain.contains("ansible_vault_password"));
+            let start_fn = method_body(ne_prod_src(), "fn start_node_exporter_batch(");
+            assert!(start_fn.contains("ansible_vault_password("));
+        }
+
+        #[test]
+        fn the_batch_plan_debug_never_carries_the_password() {
+            let ids = vec!["i-0aaa".to_string()];
+            let bastions = ne_bastions();
+            let Ok(plan) = ne_plan_batch(&ne_inputs(&ids, Some("s3cret-pw"), Some("i-0b45"), &bastions, &ne_lookup))
+            else {
+                panic!("planned")
+            };
+            let dbg = format!("{plan:?}");
+            assert!(!dbg.contains("s3cret-pw"), "{dbg}");
+            assert!(!dbg.contains(&ec2_manager::ansible_deploy::password_b64("s3cret-pw")), "{dbg}");
+        }
+
+        #[test]
+        fn the_batch_driver_never_logs_the_vault_password() {
+            let src = ne_prod_src();
+            for f in [
+                "fn start_node_exporter_batch(",
+                "fn poll_node_exporter_batches(",
+                "fn end_node_exporter_batch(",
+            ] {
+                let body = method_body(src, f);
+                let mut rest = body;
+                while let Some(at) = rest.find("self.log_node_exporter(") {
+                    let call = &rest[at..];
+                    let end = call.find(");").expect("call end");
+                    let call = &call[..end];
+                    assert!(!call.to_lowercase().contains("password"), "{f}: {call}");
+                    assert!(!call.contains("steps"), "{f} logs the typed lines: {call}");
+                    assert!(!call.contains("request"), "{f} logs the request: {call}");
+                    rest = &rest[at + 1..];
+                }
+            }
+            // Whatever ansible said is redacted before it is logged.
+            let end = method_body(src, "fn end_node_exporter_batch(");
+            assert!(end.contains("ad::redact("), "the reason is redacted");
+            // The job keeps the secrets only to redact, and has no Debug.
+            let job = src.find("struct NeBatchJob {").expect("the job");
+            assert!(!src[job.saturating_sub(120)..job].contains("#[derive"), "no derived Debug on the job");
+            assert!(!src.contains("impl std::fmt::Debug for NeBatchJob"));
+            // No reply to the poll thread carries it.
+            let rep = src.find("enum NodeExporterReply {").unwrap();
+            assert!(!src[rep..rep + 600].to_lowercase().contains("password"));
+        }
+
+        fn ne_progress(started: bool, ready: Option<u64>, run: u64, quiet: u64) -> ec2_manager::ansible_deploy::JobProgress {
+            ec2_manager::ansible_deploy::JobProgress {
+                started,
+                since_ready: ready.map(Duration::from_secs),
+                since_run_start: Duration::from_secs(run),
+                since_output: Duration::from_secs(quiet),
+            }
+        }
+
+        #[test]
+        fn a_stuck_batch_ends_as_a_failed_attempt() {
+            // Typed everything a minute ago and never started: cancel.
+            match ne_batch_step(Some("$ "), "n1", true, &ne_progress(false, Some(60), 90, 10)) {
+                NeBatchStep::Cancel(why) => assert!(why.contains("never started"), "{why}"),
+                _ => panic!("never started must cancel"),
+            }
+            // Started, then silent past the cap: failed, not cancelled.
+            let text = "__ANSIBLE_DEPLOY_START_n1\nTASK [x]\n";
+            match ne_batch_step(Some(text), "n1", true, &ne_progress(true, Some(1000), 1000, 16 * 60)) {
+                NeBatchStep::Finished { clean, reusable, .. } => {
+                    assert!(!clean);
+                    assert!(!reusable, "a hung shell is not reused");
+                }
+                _ => panic!("silent must fail"),
+            }
+            // Tab closed under it, or never opened.
+            assert!(matches!(
+                ne_batch_step(None, "n1", true, &ne_progress(false, None, 5, 5)),
+                NeBatchStep::Finished { clean: false, reusable: false, .. }
+            ));
+            assert!(matches!(ne_batch_step(None, "n1", false, &ne_progress(false, None, 5, 5)), NeBatchStep::Wait));
+            assert!(matches!(
+                ne_batch_step(None, "n1", false, &ne_progress(false, None, 91, 91)),
+                NeBatchStep::Finished { clean: false, .. }
+            ));
+            // Past the hour cap with no answer.
+            assert!(matches!(
+                ne_batch_step(Some(text), "n1", true, &ne_progress(true, Some(10), 61 * 60, 1)),
+                NeBatchStep::Finished { clean: false, .. }
+            ));
+            let src = ne_prod_src();
+            assert!(method_body(src, "fn ne_batch_step(").contains("stuck_reason("));
+            let poll = method_body(src, "fn poll_node_exporter_batches(");
+            let cancel = poll.find("NeBatchStep::Cancel").expect("cancel arm");
+            assert!(poll[cancel..].contains("cancel_unstarted_bytes()"), "Ctrl+C and unset, as the manual path");
+            // The worker's "typed everything" is what starts the clock.
+            let events = method_body(src, "fn poll_script_events(");
+            assert!(events.contains("node_exporter_batches"));
+        }
+
+        #[test]
+        fn the_batch_driver_waits_for_the_done_marker_before_replying() {
+            let started = "__ANSIBLE_DEPLOY_START_n1\nPLAY [all]\nTASK [x]\n";
+            assert!(matches!(
+                ne_batch_step(Some(started), "n1", true, &ne_progress(true, Some(30), 30, 1)),
+                NeBatchStep::Wait
+            ));
+            // Another batch's done marker on a reused tab is not ours.
+            let other = format!("{started}__ANSIBLE_DEPLOY_DONE_n0_RC=0\n");
+            assert!(matches!(
+                ne_batch_step(Some(&other), "n1", true, &ne_progress(true, Some(30), 30, 1)),
+                NeBatchStep::Wait
+            ));
+            let clean = format!(
+                "{started}PLAY RECAP ****\nip-10-0-0-1 : ok=5 changed=1 unreachable=0 failed=0\n\n__ANSIBLE_DEPLOY_DONE_n1_RC=0\n"
+            );
+            match ne_batch_step(Some(&clean), "n1", true, &ne_progress(true, Some(30), 30, 1)) {
+                NeBatchStep::Finished { clean, reusable, .. } => assert!(clean && reusable),
+                _ => panic!("done"),
+            }
+            let failed = format!(
+                "{started}PLAY RECAP ****\nip-10-0-0-1 : ok=2 changed=0 unreachable=1 failed=0\n\n__ANSIBLE_DEPLOY_DONE_n1_RC=4\n"
+            );
+            match ne_batch_step(Some(&failed), "n1", true, &ne_progress(true, Some(30), 30, 1)) {
+                NeBatchStep::Finished { clean, reusable, reason } => {
+                    assert!(!clean);
+                    assert!(reusable, "the run ended; the shell is back at the login");
+                    assert!(reason.contains("unreachable=1"), "{reason}");
+                }
+                _ => panic!("done"),
+            }
+            // rc 0 with no recap is not clean.
+            let bare = format!("{started}__ANSIBLE_DEPLOY_DONE_n1_RC=0\n");
+            assert!(matches!(
+                ne_batch_step(Some(&bare), "n1", true, &ne_progress(true, Some(30), 30, 1)),
+                NeBatchStep::Finished { clean: false, .. }
+            ));
+            // A done marker beats a stuck verdict: the run did end.
+            assert!(matches!(
+                ne_batch_step(Some(&clean), "n1", true, &ne_progress(true, Some(30), 30, 20 * 60)),
+                NeBatchStep::Finished { clean: true, .. }
+            ));
+        }
+
+        #[test]
+        fn every_batch_path_replies_once_with_its_generation() {
+            let src = ne_prod_src();
+            assert_eq!(
+                src.matches(".send(NodeExporterReply::BatchDone").count(),
+                2,
+                "the refusal arm and end_node_exporter_batch, nowhere else"
+            );
+            let end = method_body(src, "fn end_node_exporter_batch(");
+            let take = end.find("self.node_exporter_batches.remove(&generation)").expect("takes the job");
+            let send = end.find(".send(NodeExporterReply::BatchDone").expect("replies");
+            assert!(take < send, "the job is removed first, so a second end cannot reply again");
+            assert!(end[take..send].contains("return"), "no job, no reply");
+            assert!(end[send..].contains("generation: job.generation"), "echoes the batch's generation");
+            assert!(end[send..].contains("key: job.key"));
+            let poll = method_body(src, "fn poll_node_exporter_batches(");
+            assert!(poll.contains("self.end_node_exporter_batch("));
+            assert!(poll.contains("full_screen_text("));
+            // A dead session in the Scripts machinery ends the batch rather
+            // than tearing down another Scripts run.
+            let abort = method_body(src, "fn abort_script_run(");
+            let arm = abort.find("node_exporter_batches").expect("the batch arm");
+            let teardown = abort.find("self.pending_script_runs.clear()").expect("teardown");
+            assert!(arm < teardown);
+            let update = method_body(src, "fn update(");
+            assert!(update.contains("self.poll_node_exporter_batches(ctx);"));
         }
 
     }
