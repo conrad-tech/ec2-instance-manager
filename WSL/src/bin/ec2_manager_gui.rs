@@ -2441,7 +2441,8 @@ mod gui {
         /// Whitelisted MMODAL_ENV from the alert.
         env: &'a str,
         ids: &'a [String],
-        /// `jsm_auth::ansible_vault_password`; `None` or blank refuses.
+        /// Already resolved by `ne_vault_password_source`; `None` or blank
+        /// refuses.
         vault_password: Option<String>,
         /// The environment's saved primary bastion.
         saved_primary: Option<String>,
@@ -2477,8 +2478,27 @@ mod gui {
         }
     }
 
+    /// Where a batch's vault password comes from: the Fix Missing Agent Info
+    /// "Ansible vault password" box first, as typed (blank = absent), then
+    /// `store` (the Windows credential lookup), but ONLY when the user is on
+    /// `node_exporter_fix.windows_credential_users` — otherwise `store` is
+    /// never called. A blank stored value is no password.
+    fn ne_vault_password_source(
+        box_value: Option<&str>,
+        listed_for_credential: bool,
+        store: impl FnOnce() -> Option<String>,
+    ) -> Option<String> {
+        if let Some(b) = box_value.filter(|b| !b.trim().is_empty()) {
+            return Some(b.to_string());
+        }
+        if !listed_for_credential {
+            return None;
+        }
+        store().filter(|p| !p.trim().is_empty())
+    }
+
     /// Plan one batch, or say why it cannot run. Checked in this order: the
-    /// vault credential (named by its target, never its value), the saved
+    /// vault password (never its value), the saved
     /// primary bastion and that it is running in the environment, then the
     /// hosts, resolved exactly as Fix Missing Agent Info resolves instance
     /// ids (`node_exporter_targets_with_apps`): private DNS for `--limit`,
@@ -2488,11 +2508,9 @@ mod gui {
         use ec2_manager::ansible_deploy as ad;
         let env_upper = i.env.trim().to_ascii_uppercase();
         let Some(password) = i.vault_password.clone().filter(|p| !p.is_empty()) else {
-            let target = ec2_manager::jsm_auth::ansible_credential_target(i.env)
-                .unwrap_or_else(|| format!("ec2_manager/ansible_{env_upper}"));
             return Err(format!(
-                "no Ansible vault password for {env_upper}: store it in Credential Manager as \
-                 {target} or set ANSIBLE_VAULT_PASSWORD_{env_upper}"
+                "no Ansible vault password was available for {env_upper}: enter it in the \
+                 Fix Missing Agent Info 'Ansible vault password' box"
             ));
         };
         let Some(bastion_id) = i
@@ -13639,6 +13657,10 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         /// Batch tabs given up on (interrupted): never reused by the driver
         /// or by a manual Scripts run.
         node_exporter_dead_tabs: HashSet<u64>,
+        /// The OS user is on `node_exporter_fix.windows_credential_users`:
+        /// a batch may read the stored vault password when the dialog's box
+        /// is blank. Resolved once in `App::new`.
+        node_exporter_windows_credential: bool,
         /// Every tab the driver opened, and the incident key it belongs to.
         node_exporter_tab_keys: HashMap<u64, String>,
         /// Tabs of ended incidents waiting for their last batch to finish
@@ -14166,6 +14188,8 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             // Its own gate, reported to its own source. Started from the first
             // `update` (where a `Context` exists to wake the UI when a batch
             // must be deployed), so only the parameters are kept here.
+            let node_exporter_windows_credential = features
+                .node_exporter_windows_credential_for(&ec2_manager::features::current_os_user());
             let (node_exporter_start, node_exporter_startup_log) = {
                 let user = ec2_manager::features::current_os_user();
                 let my_id = escalation_assignee();
@@ -14532,6 +14556,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 node_exporter_batches: HashMap::new(),
                 node_exporter_tabs: HashMap::new(),
                 node_exporter_dead_tabs: HashSet::new(),
+                node_exporter_windows_credential,
                 node_exporter_tab_keys: HashMap::new(),
                 node_exporter_closing: HashSet::new(),
                 instance_age_notice: None,
@@ -23500,6 +23525,15 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 .person_login(&profile_id, env)
                 .unwrap_or_else(|| self.config.resolve_ssh_user(&profile_id, env));
             let saved_primary = self.config.bastion_selection(&profile_id, env).map(|(p, _)| p);
+            // The dialog's box first (kept while the dialog is open or
+            // minimized); the stored one only for a listed user.
+            let box_value: Option<String> =
+                self.agent_rem_dialog.as_ref().map(|d| d.node.vault_password.clone());
+            let vault_password = ne_vault_password_source(
+                box_value.as_deref(),
+                self.node_exporter_windows_credential,
+                || ec2_manager::jsm_auth::ansible_vault_password(env),
+            );
             let plan = {
                 let cache = &self.profile_inventory_cache;
                 let lookup = |id: &str| -> Option<NodeInstanceInfo> {
@@ -23516,7 +23550,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     app,
                     env,
                     ids,
-                    vault_password: ec2_manager::jsm_auth::ansible_vault_password(env),
+                    vault_password,
                     saved_primary,
                     env_instances: &env_instances,
                     login_user,
@@ -85075,15 +85109,19 @@ fed_expire = 4000000000
                 else {
                     panic!("no credential must refuse")
                 };
-                assert!(e.contains("ec2_manager/ansible_DEV1"), "names the credential target: {e}");
-                assert!(e.contains("ANSIBLE_VAULT_PASSWORD_DEV1"), "{e}");
+                assert!(e.contains("Ansible vault password"), "{e}");
+                assert!(e.contains("Fix Missing Agent Info"), "points at the box: {e}");
+                assert!(e.contains("DEV1"), "{e}");
+                for banned in NE_CREDENTIAL_WORDS {
+                    assert!(!e.contains(banned), "the app view never mentions {banned}: {e}");
+                }
             }
-            // The credential is checked before anything else: no bastion
-            // either still names the credential first.
+            // The password is checked before anything else: no bastion
+            // either still refuses on the password first.
             let Err(e) = ne_plan_batch(&ne_inputs(&ids, None, None, &bastions, &ne_lookup)) else {
                 panic!("refused")
             };
-            assert!(e.contains("ec2_manager/ansible_DEV1"), "{e}");
+            assert!(e.contains("Fix Missing Agent Info"), "{e}");
 
             // Every refusal is answered `clean: false` with the batch's own
             // generation, by the one arm that receives the batch.
@@ -85097,7 +85135,83 @@ fed_expire = 4000000000
             // The credential is resolved by the driver, never in the drain.
             assert!(!drain.contains("ansible_vault_password"));
             let start_fn = method_body(ne_prod_src(), "fn start_node_exporter_batch(");
-            assert!(start_fn.contains("ansible_vault_password("));
+            // The store is only ever read inside the closure handed to
+            // `ne_vault_password_source`, which decides whether to call it.
+            let src_call = start_fn.find("ne_vault_password_source(").expect("the source helper");
+            let store = start_fn.find("ansible_vault_password(").expect("the store lookup");
+            assert!(store > src_call && store - src_call < 400, "inside the helper's closure");
+            assert_eq!(start_fn.matches("ansible_vault_password(").count(), 1);
+            assert!(start_fn.contains("node.vault_password"), "the dialog's box is read first");
+            assert!(start_fn.contains("self.node_exporter_windows_credential"));
+        }
+
+        /// Words that name the Windows credential path. None may appear in
+        /// anything the app shows for this feature.
+        const NE_CREDENTIAL_WORDS: [&str; 4] =
+            ["Credential Manager", "cmdkey", "ec2_manager/ansible", "ANSIBLE_VAULT_PASSWORD"];
+
+        #[test]
+        fn the_vault_password_comes_from_the_box_first_then_the_store_for_listed_users() {
+            use std::cell::Cell;
+            // The box wins, even for a listed user; the store is not read.
+            let called = Cell::new(false);
+            let got = ne_vault_password_source(Some(" box pw "), true, || {
+                called.set(true);
+                Some("stored".to_string())
+            });
+            assert_eq!(got.as_deref(), Some(" box pw "), "the box's value as typed, untrimmed");
+            assert!(!called.get());
+            // Blank or absent box, listed user: the store.
+            for b in [None, Some(""), Some("   ")] {
+                let got = ne_vault_password_source(b, true, || Some("stored".to_string()));
+                assert_eq!(got.as_deref(), Some("stored"));
+                assert_eq!(ne_vault_password_source(b, true, || None), None, "nothing stored");
+                // Not listed: never even asked.
+                let called = Cell::new(false);
+                let got = ne_vault_password_source(b, false, || {
+                    called.set(true);
+                    Some("stored".to_string())
+                });
+                assert_eq!(got, None);
+                assert!(!called.get(), "an unlisted user never reaches the store");
+            }
+            // A blank value from the store is no password.
+            assert_eq!(ne_vault_password_source(None, true, || Some(" ".to_string())), None);
+        }
+
+        #[test]
+        fn nothing_the_app_shows_for_the_batch_driver_names_the_windows_credential() {
+            let src = ne_prod_src();
+            for f in [
+                "fn ne_plan_batch(",
+                "fn ne_vault_password_source(",
+                "fn start_node_exporter_batch(",
+                "fn poll_node_exporter_events(",
+                "fn poll_node_exporter_batches(",
+                "fn end_node_exporter_batch(",
+                "fn node_exporter_gate_report(",
+            ] {
+                let body = if f == "fn ne_plan_batch("
+                    || f == "fn ne_vault_password_source("
+                    || f == "fn node_exporter_gate_report("
+                {
+                    ne_prod_fn(f)
+                } else {
+                    method_body(src, f)
+                };
+                for line in body.lines().filter(|l| !l.trim_start().starts_with("//")) {
+                    for banned in NE_CREDENTIAL_WORDS {
+                        assert!(!line.contains(banned), "{f}: {line}");
+                    }
+                }
+            }
+            // The dialog's own text says nothing about it either.
+            let dlg = method_body(src, "fn render_agent_rem_dialog(");
+            for line in dlg.lines().filter(|l| !l.trim_start().starts_with("//")) {
+                for banned in NE_CREDENTIAL_WORDS {
+                    assert!(!line.contains(banned), "dialog: {line}");
+                }
+            }
         }
 
         #[test]

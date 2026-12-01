@@ -1432,6 +1432,13 @@ pub struct NodeExporterFixFeature {
     pub node_exporter_version: String,
     pub poll_secs: u64,
     pub fetch_count: u32,
+    /// OS usernames whose playbook batches may fall back to the Ansible
+    /// vault password in Windows Credential Manager (`ec2_manager/ansible_<ENV>`,
+    /// or `ANSIBLE_VAULT_PASSWORD_<ENV>`) when the Fix Missing Agent Info
+    /// "Ansible vault password" box is blank. Everyone else must use the box.
+    /// `"*"` is NOT honoured; a blank entry names nobody. Ships `[]`. Never
+    /// mentioned anywhere the app shows.
+    pub windows_credential_users: Vec<String>,
 }
 
 impl Default for NodeExporterFixFeature {
@@ -1452,6 +1459,7 @@ impl Default for NodeExporterFixFeature {
             node_exporter_version: "1.6.1".to_string(),
             poll_secs: 30,
             fetch_count: 10,
+            windows_credential_users: Vec::new(),
         }
     }
 }
@@ -2128,6 +2136,15 @@ impl Features {
     /// True when the node-exporter watcher may run for `user`.
     pub fn node_exporter_fix_enabled_for(&self, user: &str) -> bool {
         self.node_exporter_fix.is_allowed_user(user)
+    }
+
+    /// True when `user` (the OS user) is on
+    /// `node_exporter_fix.windows_credential_users`: only then may a playbook
+    /// batch read the vault password from Windows Credential Manager after a
+    /// blank Fix Missing Agent Info box. `"*"` is not honoured; an empty user
+    /// is on no list.
+    pub fn node_exporter_windows_credential_for(&self, user: &str) -> bool {
+        names_user(&self.node_exporter_fix.windows_credential_users, user)
     }
 
     /// True when the disk-utilization watcher may run for `user`.
@@ -4010,6 +4027,28 @@ mod node_exporter_fix_feature_tests {
         assert_eq!(c.poll_secs, 30);
         assert_eq!(c.fetch_count, 10);
         assert!(!f.node_exporter_fix_enabled_for("bconrad"));
+    }
+
+    #[test]
+    fn the_windows_credential_list_ships_empty_and_names_users_only() {
+        let f: Features =
+            serde_json::from_str(include_str!("../assets/features.json")).expect("parses");
+        assert!(f.node_exporter_fix.windows_credential_users.is_empty(), "ships []");
+        assert!(!f.node_exporter_windows_credential_for("bconrad"));
+
+        let mut f = Features::default();
+        f.node_exporter_fix.windows_credential_users = vec!["*".to_string()];
+        assert!(!f.node_exporter_windows_credential_for("bconrad"), "'*' is not honoured");
+        f.node_exporter_fix.windows_credential_users = vec!["  ".to_string(), "".to_string()];
+        assert!(!f.node_exporter_windows_credential_for(""), "a blank entry names nobody");
+        assert!(!f.node_exporter_windows_credential_for("  "));
+        f.node_exporter_fix.windows_credential_users = vec![" BConrad ".to_string()];
+        assert!(f.node_exporter_windows_credential_for("bconrad"), "case-insensitive, trimmed");
+        assert!(f.node_exporter_windows_credential_for(" BCONRAD"));
+        assert!(!f.node_exporter_windows_credential_for(""), "an unknown OS user is on no list");
+        assert!(!f.node_exporter_windows_credential_for("someone.else"));
+        // Independent of the watcher's own gate.
+        assert!(!f.node_exporter_fix.enabled);
     }
 
     #[test]

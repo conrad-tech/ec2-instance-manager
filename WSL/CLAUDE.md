@@ -2245,11 +2245,23 @@ counts as off call. Spec:
   out a Manage Fixes pause advances the incident instead of escalating it.
   Timestamps after the first probe sweep and the refresh starts are taken
   fresh.
-- **The vault password**: Credential Manager generic credential
-  `ec2_manager/ansible_<ENV>` (ENV upper-cased), password = the Ansible vault
-  password; `ANSIBLE_VAULT_PASSWORD_<ENV>` overrides. Store it with
-  `cmdkey /generic:ec2_manager/ansible_DEV1 /user:ansible /pass` (prompts for
-  the password). Missing = that batch refuses, never prompts. It is read only
+- **The vault password: the box first, the Windows credential only for a
+  named few** (`ne_vault_password_source`, pure and tested). Each batch reads
+  the Fix Missing Agent Info dialog's **"Ansible vault password" box** first
+  (as typed, while the dialog is open or minimized; blank = absent). Only if
+  that is blank, and only when the OS user is on
+  `node_exporter_fix.windows_credential_users` (ships `[]`, `"*"` not
+  honoured, blank names nobody; `Features::node_exporter_windows_credential_for`,
+  resolved once in `App::new`), is `jsm_auth::ansible_vault_password` called:
+  Credential Manager generic credential `ec2_manager/ansible_<ENV>` (ENV
+  upper-cased), `ANSIBLE_VAULT_PASSWORD_<ENV>` overriding; store it with
+  `cmdkey /generic:ec2_manager/ansible_DEV1 /user:ansible /pass`. Anyone not
+  listed never reaches that lookup at all. **The app never mentions the
+  credential** (at the maintainer's request, as it is for one person): the
+  refusal says only that no vault password was available and to enter it in
+  the box, and `nothing_the_app_shows_for_the_batch_driver_names_the_windows_credential`
+  scans the driver, refusal, gate and dialog paths. Missing from both = that
+  batch refuses, never prompts. It is read only
   in the driver, typed only into the bastion tab (base64), and **secret
   steps are masked in the log**: `run_script_worker` logs every step through
   `step_log_text`, which shows a step beginning with a space (the
@@ -2292,7 +2304,12 @@ counts as off call. Spec:
     restarted app then skips as already acknowledged (a person must finish it);
   - after a backstop, the `node_exporter:<key>` and host claims can stay held
     for up to **6h**;
-  - the vault password is **trimmed** (leading/trailing whitespace dropped).
+  - a vault password from the **Windows credential** is trimmed
+    (leading/trailing whitespace dropped); one from the **box** is used as
+    typed, as the manual Fix Missing Agent Info run uses it;
+  - unless you are on `windows_credential_users`, a batch only runs while
+    the Fix Missing Agent Info box holds the password (keep the dialog open
+    or minimized; closing it discards the box).
 
 ### Custom alerts: Add/Update alert (Alerts window)
 
