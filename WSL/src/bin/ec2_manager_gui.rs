@@ -554,6 +554,11 @@ mod gui {
         /// named on `agent_remediation.allowed_users` read which hosts had
         /// their security agents reinstalled.
         AgentRemediation,
+        /// The node-exporter watcher: the poll thread, every acknowledge,
+        /// probe, refresh, deploy batch and escalation, and the startup lines
+        /// about whether it came up. Its own source so only the people named
+        /// on `node_exporter_fix.allowed_users` read which hosts were touched.
+        NodeExporter,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -589,6 +594,7 @@ mod gui {
         custom_alerts: bool,
         disk_grow: bool,
         agent_remediation: bool,
+        node_exporter: bool,
     }
 
     impl OnCallFilters {
@@ -607,6 +613,7 @@ mod gui {
                 || self.custom_alerts
                 || self.disk_grow
                 || self.agent_remediation
+                || self.node_exporter
         }
 
         fn includes(self, source: LogSource) -> bool {
@@ -626,6 +633,7 @@ mod gui {
                 LogSource::CustomAlerts => self.custom_alerts,
                 LogSource::DiskGrow => self.disk_grow,
                 LogSource::AgentRemediation => self.agent_remediation,
+                LogSource::NodeExporter => self.node_exporter,
                 LogSource::App => false,
             }
         }
@@ -675,6 +683,9 @@ mod gui {
             if self.agent_remediation {
                 picked.push("Missing Agent Info");
             }
+            if self.node_exporter {
+                picked.push("Node Exporter");
+            }
             if picked.is_empty() {
                 // Renamed from "On-Call" when Jira and Alerts joined it: a
                 // dropdown that narrows to a Jira ticket is not an on-call
@@ -721,6 +732,7 @@ mod gui {
         custom_alerts: bool,
         disk_grow: bool,
         agent_remediation: bool,
+        node_exporter: bool,
     }
 
     impl LogVisibility {
@@ -757,6 +769,9 @@ mod gui {
                 // Named on the list, `"*"` not honoured, `enabled` not
                 // consulted: the same rule as the watchers above.
                 agent_remediation: features.agent_remediation.is_listed_user(user),
+                // Named on the list, `"*"` not honoured, `enabled` not
+                // consulted: the same rule as the watchers above.
+                node_exporter: features.node_exporter_fix.is_listed_user(user),
             }
         }
 
@@ -777,6 +792,7 @@ mod gui {
                 LogSource::CustomAlerts => self.custom_alerts,
                 LogSource::DiskGrow => self.disk_grow,
                 LogSource::AgentRemediation => self.agent_remediation,
+                LogSource::NodeExporter => self.node_exporter,
             }
         }
 
@@ -796,6 +812,7 @@ mod gui {
                 || self.custom_alerts
                 || self.disk_grow
                 || self.agent_remediation
+                || self.node_exporter
         }
     }
 
@@ -13267,6 +13284,11 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         /// The disk-utilization watcher; `None` while any gate is shut --
         /// `disk_grow_gate_report` names which.
         disk_grow: Option<DiskGrowRuntime>,
+        /// The node-exporter watcher, once started from the first `update`.
+        node_exporter: Option<NodeExporterRuntime>,
+        /// Set in `App::new` when the gate armed the watcher; taken (once) by
+        /// `start_node_exporter_watcher`.
+        node_exporter_start: Option<NodeExporterStart>,
         /// Finished remediations waiting on a notifier: the outcome code
         /// (`RE-F`/`RE-N`/`RE-K`/`RE-C`) and the alert's `createdAt`.
         /// Nothing reads this yet — wiring it to a send path is a separate,
@@ -13785,6 +13807,32 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 (rt, lines)
             };
 
+            // Its own gate, reported to its own source. Started from the first
+            // `update` (where a `Context` exists to wake the UI when a batch
+            // must be deployed), so only the parameters are kept here.
+            let (node_exporter_start, node_exporter_startup_log) = {
+                let user = ec2_manager::features::current_os_user();
+                let my_id = escalation_assignee();
+                let (armed, lines) = node_exporter_gate_report(
+                    &options.mode,
+                    &features.node_exporter_fix,
+                    &user,
+                    resolved_alerts_auth.is_complete(),
+                    my_id.as_deref(),
+                );
+                let start = armed.then(|| NodeExporterStart {
+                    auth: resolved_alerts_auth.clone(),
+                    cfg: features.node_exporter_fix.clone(),
+                    reaper_cfg: features.reaper.clone(),
+                    unhealthy_cfg: features.unhealthy_host.clone(),
+                    grafana_cfg: features.grafana.clone(),
+                    app_config: config.clone(),
+                    mode: options.mode.clone(),
+                    in_flight: Arc::clone(&reaper_in_flight),
+                });
+                (start, lines)
+            };
+
             let mut app = Self {
                 wsl_setup_state,
                 wsl_setup_status: None,
@@ -14122,6 +14170,8 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 instance_age,
                 grafana,
                 disk_grow,
+                node_exporter: None,
+                node_exporter_start,
                 instance_age_notice: None,
                 instance_age_protected_lines: Vec::new(),
                 protected_alerts: std::collections::HashMap::new(),
@@ -14266,6 +14316,10 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 let level = if is_warn { LogLevel::Warn } else { LogLevel::Info };
                 app.log_grafana(level, msg);
             }
+            for (is_warn, msg) in node_exporter_startup_log {
+                let level = if is_warn { LogLevel::Warn } else { LogLevel::Info };
+                app.log_node_exporter(level, msg);
+            }
             for (is_warn, msg) in disk_grow_startup_log {
                 // Its own tag: "the watcher never came up" is the first thing
                 // to look for under Sources -> Disk Utilization.
@@ -14344,6 +14398,11 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 features.disk_grow_enabled_for(&os_user)
             );
             app.log_disk_grow(LogLevel::Info, disk_grow_gate);
+            let node_exporter_gate = format!(
+                "gates: node_exporter_fix={}",
+                features.node_exporter_fix_enabled_for(&os_user)
+            );
+            app.log_node_exporter(LogLevel::Info, node_exporter_gate);
             let agent_rem_gate = format!(
                 "gates: agent_remediation={} (enabled={}, named={})",
                 features.agent_remediation_enabled_for(&os_user),
@@ -15604,6 +15663,10 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
 
         fn log_disk_grow(&mut self, level: LogLevel, message: impl Into<String>) {
             self.log_from(LogSource::DiskGrow, level, message);
+        }
+
+        fn log_node_exporter(&mut self, level: LogLevel, message: impl Into<String>) {
+            self.log_from(LogSource::NodeExporter, level, message);
         }
 
         /// Everything Scripts -> On-Call -> Agent Remediation says about
@@ -22892,6 +22955,71 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                 LogLevel::Error,
                                 format!(
                                     "grafana: escalation for {alert_id} FAILED TO SEND — \
+                                     {detail}. The alert is acknowledged and nothing will \
+                                     ring; handle it by hand"
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Start the node-exporter watcher, once, if `App::new` armed it.
+        fn start_node_exporter_watcher(&mut self, ctx: &egui::Context) {
+            let Some(p) = self.node_exporter_start.take() else { return };
+            self.node_exporter = Some(start_node_exporter_poll(
+                p.auth,
+                p.cfg,
+                p.reaper_cfg,
+                p.unhealthy_cfg,
+                p.grafana_cfg,
+                p.app_config,
+                p.mode,
+                p.in_flight,
+                Some(ctx.clone()),
+            ));
+        }
+
+        /// Drain whatever the node-exporter watcher has said since the last
+        /// frame. The acknowledges, probes, refreshes and escalations happen
+        /// on its own thread; a `DeployBatch` is the one request it makes of
+        /// the main thread.
+        ///
+        /// The playbook driver arrives with Task 7; until then a batch is
+        /// answered `clean: false` at once: the watcher then retries it once
+        /// and escalates, rather than waiting on a deploy that never runs.
+        fn poll_node_exporter_events(&mut self) {
+            let Some(rt) = &self.node_exporter else { return };
+            let events: Vec<NodeExporterEvent> = rt.rx.try_iter().collect();
+            let reply_tx = rt.reply_tx.clone();
+            for ev in events {
+                match ev {
+                    NodeExporterEvent::Note { level, message } => {
+                        self.log_node_exporter(level, message)
+                    }
+                    NodeExporterEvent::DeployBatch { key, alert_id, ids, subject, app, env, attempt } => {
+                        self.log_node_exporter(
+                            LogLevel::Error,
+                            format!(
+                                "node exporter: {alert_id} — cannot deploy to {} ({app} in {env},                                  {}, attempt {attempt}): no playbook driver in this build;                                  reporting the batch as failed",
+                                ids.join(", "),
+                                subject.region
+                            ),
+                        );
+                        let _ = reply_tx.send(NodeExporterReply::BatchDone { key, clean: false });
+                    }
+                    NodeExporterEvent::Escalated { alert_id, detail, ok } => {
+                        if ok {
+                            self.log_node_exporter(
+                                LogLevel::Warn,
+                                format!("node exporter: escalation for {alert_id} {detail}"),
+                            );
+                        } else {
+                            self.log_node_exporter(
+                                LogLevel::Error,
+                                format!(
+                                    "node exporter: escalation for {alert_id} FAILED TO SEND — \
                                      {detail}. The alert is acknowledged and nothing will \
                                      ring; handle it by hand"
                                 ),
@@ -47957,6 +48085,17 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                             );
                         });
                     }
+                    if vis.node_exporter {
+                        ui.horizontal(|ui| {
+                            ui.label("Node Exporter");
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.checkbox(&mut self.oncall_filters.node_exporter, "");
+                                },
+                            );
+                        });
+                    }
                     if vis.alert_test {
                         ui.horizontal(|ui| {
                             ui.label("Alert Test");
@@ -48194,6 +48333,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             // frame.
             self.start_alerts_badge_poll(ctx);
             self.start_jira_background_poll(ctx);
+            self.start_node_exporter_watcher(ctx);
             // Read from the window state itself, every frame, rather than
             // written at each of the four places that close that window —
             // one of them would eventually forget.
@@ -48523,11 +48663,13 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 self.poll_instance_age_events();
                 self.poll_grafana_events();
                 self.poll_disk_grow_events();
+                self.poll_node_exporter_events();
                 if self.pingdom.is_some()
                     || self.unhealthy_host.is_some()
                     || self.instance_age.is_some()
                     || self.grafana.is_some()
                     || self.disk_grow.is_some()
+                    || self.node_exporter.is_some()
                     || self.custom_alerts.is_some()
                 {
                     // The watcher runs on its own thread and does not need a
@@ -54057,6 +54199,1082 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             }
         });
         GrafanaRuntime { rx, _handle: handle }
+    }
+
+    // -----------------------------------------------------------------------
+    // Node-exporter watcher (`Cassandra-Missing-Node-Exporter-Info`)
+    // -----------------------------------------------------------------------
+
+    /// What the node-exporter poll thread tells the UI. Nothing here ever
+    /// carries the Ansible vault password: the main thread resolves it per
+    /// deploy, for the bastion tab only.
+    enum NodeExporterEvent {
+        Note { level: LogLevel, message: String },
+        /// Run the playbook on `ids` (one batch, at most `batch_size` hosts).
+        /// The main thread answers with `NodeExporterReply::BatchDone` for the
+        /// same `key`; the next batch is not sent before that answer.
+        /// `app` and `env` are whitelisted (`node_exporter_fix::is_safe_token`)
+        /// and are the only values from the alert that may reach a shell;
+        /// `subject` is the alert as read, for the account and region.
+        DeployBatch {
+            key: String,
+            alert_id: String,
+            ids: Vec<String>,
+            subject: ec2_manager::node_exporter_fix::Subject,
+            app: String,
+            env: String,
+            /// 1 for a batch's first run, 2 for its one retry.
+            attempt: u32,
+        },
+        Escalated { alert_id: String, detail: String, ok: bool },
+    }
+
+    /// What the main thread tells the node-exporter poll thread.
+    enum NodeExporterReply {
+        /// The batch for `key` ended; `clean` = rc 0 and a recap with no
+        /// failed or unreachable host. A stuck or refused run is `false`.
+        BatchDone { key: String, clean: bool },
+    }
+
+    struct NodeExporterRuntime {
+        rx: std::sync::mpsc::Receiver<NodeExporterEvent>,
+        reply_tx: std::sync::mpsc::Sender<NodeExporterReply>,
+        _handle: std::thread::JoinHandle<()>,
+    }
+
+    /// Everything the watcher needs, decided in `App::new` (where the gate is
+    /// judged and reported) and started from the first `update`, where there
+    /// is a `Context` to wake the UI with when a batch must be deployed.
+    struct NodeExporterStart {
+        auth: ec2_manager::alerts::AlertsAuth,
+        cfg: ec2_manager::features::NodeExporterFixFeature,
+        reaper_cfg: ec2_manager::features::ReaperFeature,
+        unhealthy_cfg: ec2_manager::features::UnhealthyHostFeature,
+        grafana_cfg: ec2_manager::features::GrafanaFeature,
+        app_config: ec2_manager::config::AppConfig,
+        mode: Mode,
+        in_flight: ReaperInFlight,
+    }
+
+    /// No reply from the deploy driver for this long means the batch is
+    /// treated as lost: the incident escalates and nothing more is deployed
+    /// (never re-sent, which could put two runs on the same hosts).
+    const NODE_EXPORTER_BATCH_REPLY_CAP: Duration = Duration::from_secs(2 * 60 * 60);
+    /// A settle-end re-read that keeps failing escalates as "still open
+    /// (unconfirmed)" after this many polls, rather than never paging.
+    const NODE_EXPORTER_MAX_REREAD_FAILURES: u32 = 5;
+    /// One SSM probe's wait.
+    const NODE_EXPORTER_PROBE_TIMEOUT: Duration = Duration::from_secs(120);
+
+    /// Whether a NEW incident may start this poll. Off call, or unable to
+    /// tell, starts nothing at all: no acknowledge, no probe, no escalation.
+    /// Incidents already running finish regardless.
+    fn node_exporter_on_call_decision(lookup: std::result::Result<bool, String>) -> (bool, String) {
+        match lookup {
+            Ok(true) => (true, "node exporter: on call — watching the feed".to_string()),
+            Ok(false) => (
+                false,
+                "node exporter: off call — no new incident starts; anything already running \
+                 finishes"
+                    .to_string(),
+            ),
+            Err(e) => (
+                false,
+                format!(
+                    "node exporter: on-call lookup failed ({e}) — treating as off call, so no \
+                     new incident starts"
+                ),
+            ),
+        }
+    }
+
+    /// Why the node-exporter watcher is or is not running, one line per fact,
+    /// for its own log source only. The vault credential is not checked here:
+    /// it is per environment, so it is checked per incident when a batch is
+    /// deployed. No account id or address is ever put in a line.
+    fn node_exporter_gate_report(
+        mode: &Mode,
+        cfg: &ec2_manager::features::NodeExporterFixFeature,
+        user: &str,
+        auth_complete: bool,
+        my_id: Option<&str>,
+    ) -> (bool, Vec<(bool, String)>) {
+        let off = |why: String| (false, vec![(false, format!("node exporter: off — {why}"))]);
+        if *mode != Mode::Live {
+            return off(format!(
+                "the app is in {} mode, not live. Every AWS read here needs Live",
+                mode.as_str()
+            ));
+        }
+        if !cfg.enabled {
+            return off("node_exporter_fix.enabled is false in this build".to_string());
+        }
+        if !cfg.is_allowed_user(user) {
+            return off(format!(
+                "os_user '{user}' is not on node_exporter_fix.allowed_users (note '*' is \
+                 deliberately not honoured here)"
+            ));
+        }
+        if !cfg.title_contains.iter().any(|t| !t.trim().is_empty()) {
+            return off(
+                "node_exporter_fix.title_contains names nothing, so the matcher claims nothing"
+                    .to_string(),
+            );
+        }
+        if !auth_complete {
+            return off("no JSM credentials resolved, so the alert feed cannot be read".to_string());
+        }
+        if my_id.map(str::trim).unwrap_or("").is_empty() {
+            return off(
+                "no Atlassian account id (MY_ID) is configured. It stays dark rather than running \
+                 acknowledge-only: silencing a live page and then never being able to ring is \
+                 worse than doing nothing"
+                    .to_string(),
+            );
+        }
+        (
+            true,
+            vec![(
+                false,
+                format!(
+                    "node exporter: armed, ON CALL ONLY — polling every {}s over the {} newest \
+                     alert(s); acknowledge, probe and re-run the playbook {} host(s) at a time \
+                     (instance refresh for {:?}), wait {} minute(s), escalate once if the alert \
+                     is still open; titles ~{:?}",
+                    cfg.poll_secs.max(5),
+                    cfg.fetch_count.max(1),
+                    cfg.batch_size,
+                    cfg.refresh_applications,
+                    cfg.settle_mins,
+                    cfg.title_contains
+                ),
+            )],
+        )
+    }
+
+    /// The authorised context for the account and region the alert names.
+    /// The account number must be one in accounts.json; the region is
+    /// whitelisted before it can reach `--region`.
+    fn node_exporter_context(
+        mode: &Mode,
+        app_config: &ec2_manager::config::AppConfig,
+        subject: &ec2_manager::node_exporter_fix::Subject,
+    ) -> std::result::Result<AwsContext, String> {
+        let number = subject.account_number.trim();
+        let profiles = ec2_manager::accounts::load_accounts();
+        if !profiles.iter().any(|p| p.account_id == number) {
+            return Err(format!(
+                "the alert's account number {number} is not an account in accounts.json — \
+                 refusing to use credentials for it"
+            ));
+        }
+        let region = subject.region.trim();
+        if !ec2_manager::node_exporter_fix::is_safe_region(region) {
+            return Err(format!("the alert's region {region:?} is not a region name"));
+        }
+        let mut ctx = reaper_account_context(mode, app_config, number)?;
+        ctx.region = region.to_string();
+        Ok(ctx)
+    }
+
+    /// Running instances tagged with the alert's ApplicationName and
+    /// MMODAL_ENV. Read-only. The `--filters` values are constants (tag key
+    /// and state); the app and environment are matched in Rust,
+    /// case-insensitively, and never reach an argument.
+    fn node_exporter_list_instances(
+        ctx: &AwsContext,
+        subject: &ec2_manager::node_exporter_fix::Subject,
+    ) -> std::result::Result<Vec<String>, String> {
+        let raw = aws_json(
+            &ctx.profile,
+            &ctx.region,
+            &[
+                "ec2",
+                "describe-instances",
+                "--filters",
+                "Name=tag-key,Values=ApplicationName",
+                "Name=instance-state-name,Values=running",
+            ],
+        )?;
+        ec2_manager::node_exporter_fix::parse_tagged_instances(&raw, &subject.app, &subject.env)
+    }
+
+    /// Refresh path: the distinct ASGs behind `ids`. Any instance whose group
+    /// tag is missing or unreadable refuses the whole run: never refresh a
+    /// guess. EC2 API only; SSM is never consulted on this path.
+    fn node_exporter_refresh_groups(
+        ctx: &AwsContext,
+        ids: &[String],
+    ) -> std::result::Result<Vec<String>, String> {
+        let mut groups: Vec<String> = Vec::new();
+        for id in ids {
+            match instance_asg_group(&ctx.profile, &ctx.region, id) {
+                Ok(Some(g)) => {
+                    if !groups.contains(&g) {
+                        groups.push(g);
+                    }
+                }
+                Ok(None) => {
+                    return Err(format!(
+                        "{id} carries no aws:autoscaling:groupName tag — nothing would replace \
+                         it, so the whole run is refused"
+                    ))
+                }
+                Err(e) => return Err(format!("could not read the group of {id}: {e}")),
+            }
+        }
+        groups.sort();
+        Ok(groups)
+    }
+
+    /// Refresh path: each group's refresh status (`None` = unreadable). With
+    /// no id (a refresh that was already running) the group's latest refresh
+    /// is read. Autoscaling API only.
+    fn node_exporter_refresh_statuses(
+        ctx: &AwsContext,
+        refreshes: &[(String, Option<String>)],
+    ) -> Vec<(String, Option<String>)> {
+        refreshes
+            .iter()
+            .map(|(group, id)| {
+                let read = match id {
+                    Some(rid) => ec2_manager::asg::fetch_refresh_progress(
+                        &ctx.profile,
+                        &ctx.region,
+                        group,
+                        rid,
+                    ),
+                    None => ec2_manager::asg::fetch_latest_refresh(&ctx.profile, &ctx.region, group),
+                };
+                (group.clone(), read.ok().flatten().map(|p| p.status))
+            })
+            .collect()
+    }
+
+    /// What one probe sweep found.
+    #[derive(Default)]
+    struct NodeExporterSweep {
+        healthy: Vec<String>,
+        /// Reachable but not healthy, with the failed checks (an unreadable
+        /// probe from a reachable box is unhealthy: unknown is never healthy).
+        unhealthy: Vec<(String, String)>,
+        /// SSM could not deliver or never answered. Never deployed to.
+        unreachable: Vec<(String, String)>,
+    }
+
+    /// Playbook path: the read-only probe on every host over SSM, a few at a
+    /// time. Never on the refresh path.
+    fn node_exporter_probe_hosts(
+        ctx: &AwsContext,
+        ids: &[String],
+        cfg: &ec2_manager::features::NodeExporterFixFeature,
+    ) -> NodeExporterSweep {
+        use ec2_manager::node_exporter_fix::{self as nef, Health};
+        let command = b64_script_command(&nef::probe_command(
+            &cfg.node_exporter_version,
+            cfg.metrics_fresh_mins,
+        ));
+        let mut sweep = NodeExporterSweep::default();
+        for chunk in ids.chunks(8) {
+            let results: Vec<(String, std::result::Result<String, String>)> =
+                std::thread::scope(|s| {
+                    let handles: Vec<_> = chunk
+                        .iter()
+                        .map(|id| {
+                            let command = &command;
+                            s.spawn(move || {
+                                (
+                                    id.clone(),
+                                    exec_remote_command(
+                                        &None,
+                                        ctx,
+                                        id,
+                                        command,
+                                        NODE_EXPORTER_PROBE_TIMEOUT,
+                                    ),
+                                )
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .zip(chunk.iter())
+                        .map(|(h, id)| {
+                            h.join()
+                                .unwrap_or_else(|_| (id.clone(), Err("probe thread panicked".into())))
+                        })
+                        .collect()
+                });
+            for (id, r) in results {
+                match r {
+                    Err(e) => sweep.unreachable.push((id, e)),
+                    Ok(out) => match nef::parse_probe(&out) {
+                        Health::Healthy => sweep.healthy.push(id),
+                        Health::Unhealthy(failed) => {
+                            sweep.unhealthy.push((id, format!("failed: {}", failed.join(", "))))
+                        }
+                        Health::Unknown => {
+                            sweep.unhealthy.push((id, "probe output unreadable".to_string()))
+                        }
+                    },
+                }
+            }
+        }
+        sweep
+    }
+
+    /// One running incident, as the poll thread sees it beside the pure state.
+    struct NeIncident {
+        alert_id: String,
+        subject: ec2_manager::node_exporter_fix::Subject,
+        path: ec2_manager::node_exporter_fix::PathKind,
+        ctx: Option<AwsContext>,
+        /// Refresh path: `(group, refresh id)`; `None` = one already running.
+        refreshes: Vec<(String, Option<String>)>,
+        refresh_done: bool,
+        /// Playbook path: when the batch now out was sent.
+        awaiting_batch: Option<u64>,
+        /// Playbook path: anything was deployed (decides what an open alert at
+        /// the settle end means).
+        deployed: bool,
+        reread_pending: bool,
+        reread_failures: u32,
+        /// This incident has escalated, by any path. Never twice.
+        escalated: bool,
+        /// Held for the incident's life; released when it is dropped.
+        _claims: Vec<InFlightGuard>,
+    }
+
+    /// The node-exporter watcher's poll thread (spec "Flow" and "ASG
+    /// applications").
+    ///
+    /// Per poll: replies from the deploy driver, then running incidents
+    /// (refresh progress, settle ends, re-probes), and only then new alerts,
+    /// on call only. Per new alert: read in full -> parse the subject (refuse
+    /// a template) -> count it (`state.begin`) -> acknowledge FIRST -> account
+    /// context -> list the hosts -> refresh or probe-and-deploy.
+    ///
+    /// Escalation contract: one signal per path. A batch failing twice and a
+    /// failed refresh are read through `take_escalation`; the ceiling through
+    /// `Step::EscalateRefreshCeiling`; a still-open alert and a re-probe
+    /// failure escalate here directly. Every one goes through the single
+    /// `escalate` closure (at most once per incident, spawned, never retried)
+    /// and the incident is finished afterwards — except an SSM-unreachable
+    /// host, which escalates at once while the reachable hosts are still fixed.
+    #[allow(clippy::too_many_arguments)]
+    fn start_node_exporter_poll(
+        auth: ec2_manager::alerts::AlertsAuth,
+        cfg: ec2_manager::features::NodeExporterFixFeature,
+        reaper_cfg: ec2_manager::features::ReaperFeature,
+        unhealthy_cfg: ec2_manager::features::UnhealthyHostFeature,
+        grafana_cfg: ec2_manager::features::GrafanaFeature,
+        app_config: ec2_manager::config::AppConfig,
+        mode: Mode,
+        in_flight: ReaperInFlight,
+        egui_ctx: Option<egui::Context>,
+    ) -> NodeExporterRuntime {
+        use ec2_manager::{alerts, node_exporter_fix as nef, oncall, reaper};
+
+        let (tx, rx) = std::sync::mpsc::channel::<NodeExporterEvent>();
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel::<NodeExporterReply>();
+        let handle = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let mut state = nef::NodeExporterState::new(nef::Timing::from_feature(&cfg));
+            let schedule_id = reaper_cfg.resolved_schedule_id();
+            let atlassian_id = reaper_cfg.resolved_atlassian_account_id();
+            let poll = Duration::from_secs(cfg.poll_secs.max(5));
+            let reply_cap_ms = NODE_EXPORTER_BATCH_REPLY_CAP.as_millis() as u64;
+            let mut last_on_call: Option<bool> = None;
+            let mut seen: HashSet<String> = HashSet::new();
+            let mut reasons: HashMap<String, String> = HashMap::new();
+            let mut incidents: HashMap<String, NeIncident> = HashMap::new();
+            let mut replies: Vec<NodeExporterReply> = Vec::new();
+
+            let send = |ev: NodeExporterEvent| {
+                let _ = tx.send(ev);
+                if let Some(c) = &egui_ctx {
+                    c.request_repaint();
+                }
+            };
+            let note = |level: LogLevel, message: String| send(NodeExporterEvent::Note { level, message });
+            // A refusal that repeats every poll is said once per change.
+            let mut note_once = |key: &str, level: LogLevel, message: String| {
+                if reasons.get(key) != Some(&message) {
+                    reasons.insert(key.to_string(), message.clone());
+                    note(level, message);
+                }
+            };
+            // The one escalation path: at most once per incident, spawned
+            // (two HTTP calls must not stall the watcher), never retried.
+            let escalate = |inc: &mut NeIncident, why: &str| {
+                if inc.escalated {
+                    note(
+                        LogLevel::Warn,
+                        format!(
+                            "node exporter: {} — {why}; this incident already escalated once, \
+                             not again",
+                            inc.alert_id
+                        ),
+                    );
+                    return;
+                }
+                inc.escalated = true;
+                note(LogLevel::Error, format!("node exporter: {} — {why}; escalating", inc.alert_id));
+                let (tx2, auth2, id, c2) =
+                    (tx.clone(), auth.clone(), inc.alert_id.clone(), egui_ctx.clone());
+                std::thread::spawn(move || {
+                    let (ok, detail) = match escalate_by_assigning(&auth2, &id) {
+                        Ok(what) => (true, what),
+                        Err(reason) => (false, reason),
+                    };
+                    let _ = tx2.send(NodeExporterEvent::Escalated { alert_id: id, detail, ok });
+                    if let Some(c) = c2 {
+                        c.request_repaint();
+                    }
+                });
+            };
+            // Sends the incident's next batch, if there is one.
+            let dispatch = |state: &mut nef::NodeExporterState,
+                            inc: &mut NeIncident,
+                            key: &str,
+                            attempt: u32,
+                            now_ms: u64| {
+                let Some(ids) = state.next_batch(key) else { return };
+                inc.deployed = true;
+                inc.awaiting_batch = Some(now_ms);
+                note(
+                    LogLevel::Warn,
+                    format!(
+                        "node exporter: {} — deploying the playbook to {} (attempt {attempt})",
+                        inc.alert_id,
+                        ids.join(", ")
+                    ),
+                );
+                send(NodeExporterEvent::DeployBatch {
+                    key: key.to_string(),
+                    alert_id: inc.alert_id.clone(),
+                    ids,
+                    subject: inc.subject.clone(),
+                    app: inc.subject.app.trim().to_string(),
+                    env: inc.subject.env.trim().to_string(),
+                    attempt,
+                });
+            };
+
+            loop {
+                let now_ms = monotonic_ms(started);
+
+                // 1. The deploy driver's answers, and the backstop for one
+                //    that never comes.
+                replies.extend(reply_rx.try_iter());
+                let lost: Vec<String> = incidents
+                    .iter()
+                    .filter(|(_, i)| {
+                        i.awaiting_batch.is_some_and(|t| now_ms.saturating_sub(t) >= reply_cap_ms)
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for key in lost {
+                    if let Some(mut inc) = incidents.remove(&key) {
+                        let why = format!(
+                            "no answer from the deploy driver in {} minute(s); nothing more is \
+                             deployed",
+                            reply_cap_ms / 60_000
+                        );
+                        escalate(&mut inc, &why);
+                        state.finish(&key);
+                    }
+                }
+                for reply in replies.drain(..) {
+                    let NodeExporterReply::BatchDone { key, clean } = reply;
+                    let Some(inc) = incidents.get_mut(&key) else {
+                        note(LogLevel::Warn, format!("node exporter: batch reply for {key}, which is not running — ignored"));
+                        continue;
+                    };
+                    if inc.awaiting_batch.take().is_none() {
+                        note(LogLevel::Warn, format!("node exporter: {} — unexpected batch reply, ignored", inc.alert_id));
+                        continue;
+                    }
+                    let next = state.batch_done(&key, clean, now_ms);
+                    if state.take_escalation(&key) {
+                        escalate(inc, "the playbook failed twice on the same batch; the remaining batches are stopped");
+                        incidents.remove(&key);
+                        state.finish(&key);
+                        continue;
+                    }
+                    match next {
+                        nef::BatchNext::Retry => {
+                            note(LogLevel::Warn, format!("node exporter: {} — batch failed; retrying it once", inc.alert_id));
+                            dispatch(&mut state, inc, &key, 2, now_ms);
+                        }
+                        nef::BatchNext::Next => {
+                            note(LogLevel::Info, format!("node exporter: {} — batch passed; next batch", inc.alert_id));
+                            dispatch(&mut state, inc, &key, 1, now_ms);
+                        }
+                        nef::BatchNext::Verify => note(
+                            LogLevel::Info,
+                            format!(
+                                "node exporter: {} — every batch passed; the alert has {} minute(s) to clear",
+                                inc.alert_id, cfg.settle_mins
+                            ),
+                        ),
+                        nef::BatchNext::Escalate => note(
+                            LogLevel::Warn,
+                            format!("node exporter: {} — batch reply after the incident ended; ignored", inc.alert_id),
+                        ),
+                    }
+                }
+
+                // 2. Refresh progress (EC2/ASG API only).
+                let watching: Vec<String> = incidents
+                    .iter()
+                    .filter(|(_, i)| {
+                        i.path == nef::PathKind::Refresh
+                            && !i.refresh_done
+                            && !i.refreshes.is_empty()
+                            && i.ctx.is_some()
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for key in watching {
+                    let Some(inc) = incidents.get_mut(&key) else { continue };
+                    let Some(ctx) = inc.ctx.as_ref() else { continue };
+                    let statuses = node_exporter_refresh_statuses(ctx, &inc.refreshes);
+                    match nef::refresh_overall(&statuses) {
+                        nef::RefreshOverall::Waiting => {}
+                        nef::RefreshOverall::Successful => {
+                            inc.refresh_done = true;
+                            state.refresh_finished(&key, true, now_ms);
+                            note(
+                                LogLevel::Info,
+                                format!(
+                                    "node exporter: {} — instance refresh Successful; the alert has \
+                                     {} minute(s) to clear",
+                                    inc.alert_id, cfg.settle_mins
+                                ),
+                            );
+                        }
+                        nef::RefreshOverall::Failed(why) => {
+                            inc.refresh_done = true;
+                            state.refresh_finished(&key, false, now_ms);
+                            if state.take_escalation(&key) {
+                                escalate(inc, &why);
+                            }
+                            incidents.remove(&key);
+                            state.finish(&key);
+                        }
+                    }
+                }
+
+                // 3. Timers that fell due.
+                for step in state.due(now_ms) {
+                    match step {
+                        nef::Step::EscalateRefreshCeiling { key } => {
+                            if let Some(mut inc) = incidents.remove(&key) {
+                                let why = format!(
+                                    "the instance refresh did not report Successful within {} \
+                                     minute(s)",
+                                    cfg.refresh_ceiling_mins
+                                );
+                                escalate(&mut inc, &why);
+                            }
+                            state.finish(&key);
+                        }
+                        nef::Step::ReReadAlert { key } => {
+                            if let Some(inc) = incidents.get_mut(&key) {
+                                inc.reread_pending = true;
+                            }
+                        }
+                        nef::Step::ReProbe { key, ids } => {
+                            let Some(mut inc) = incidents.remove(&key) else {
+                                state.finish(&key);
+                                continue;
+                            };
+                            let Some(ctx) = inc.ctx.clone() else {
+                                state.finish(&key);
+                                continue;
+                            };
+                            let sweep = node_exporter_probe_hosts(&ctx, &ids, &cfg);
+                            if sweep.unhealthy.is_empty() && sweep.unreachable.is_empty() && inc.escalated {
+                                // A host SSM could not reach was escalated at
+                                // the start; closing the alert would bury that.
+                                note(
+                                    LogLevel::Warn,
+                                    format!(
+                                        "node exporter: {} — re-probe: the fixed host(s) are \
+                                         healthy, but this incident already escalated (a host \
+                                         was not reached); leaving the alert open",
+                                        inc.alert_id
+                                    ),
+                                );
+                            } else if sweep.unhealthy.is_empty() && sweep.unreachable.is_empty() {
+                                note(
+                                    LogLevel::Warn,
+                                    format!(
+                                        "node exporter: {} — re-probe: all {} fixed host(s) healthy; \
+                                         closing the alert",
+                                        inc.alert_id,
+                                        sweep.healthy.len()
+                                    ),
+                                );
+                                if let Err(e) = alerts::close_alert(&auth, &inc.alert_id) {
+                                    note(
+                                        LogLevel::Warn,
+                                        format!(
+                                            "node exporter: {} — could not close the alert: {e} \
+                                             (the hosts verified healthy; not escalated)",
+                                            inc.alert_id
+                                        ),
+                                    );
+                                }
+                            } else {
+                                let bad: Vec<String> = sweep
+                                    .unhealthy
+                                    .iter()
+                                    .chain(sweep.unreachable.iter())
+                                    .map(|(id, why)| format!("{id} ({why})"))
+                                    .collect();
+                                let why = format!(
+                                    "still open {} minute(s) after the playbook and the re-probe \
+                                     found: {}",
+                                    cfg.settle_mins,
+                                    bad.join("; ")
+                                );
+                                escalate(&mut inc, &why);
+                            }
+                            state.finish(&key);
+                        }
+                    }
+                }
+
+                // 3b. Settle-end re-reads (retried on failure, bounded).
+                let rereads: Vec<String> = incidents
+                    .iter()
+                    .filter(|(_, i)| i.reread_pending)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for key in rereads {
+                    let Some(inc) = incidents.get_mut(&key) else { continue };
+                    match alerts::fetch_alert(&auth, &inc.alert_id) {
+                        Ok(a) if reaper::alert_is_closed(&a.status) => {
+                            note(
+                                LogLevel::Info,
+                                format!("node exporter: {} closed — done", inc.alert_id),
+                            );
+                            incidents.remove(&key);
+                            state.finish(&key);
+                        }
+                        Ok(_) => {
+                            inc.reread_pending = false;
+                            if inc.path == nef::PathKind::Playbook && inc.deployed {
+                                // Re-probe only the hosts deployed to (next due()).
+                                note(
+                                    LogLevel::Info,
+                                    format!(
+                                        "node exporter: {} still open after {} minute(s); \
+                                         re-probing the fixed host(s)",
+                                        inc.alert_id, cfg.settle_mins
+                                    ),
+                                );
+                                state.alert_still_open(&key);
+                            } else {
+                                let why = format!(
+                                    "the alert is still open {} minute(s) after {}",
+                                    cfg.settle_mins,
+                                    if inc.path == nef::PathKind::Refresh {
+                                        "the instance refresh succeeded"
+                                    } else {
+                                        "every host probed healthy"
+                                    }
+                                );
+                                escalate(inc, &why);
+                                incidents.remove(&key);
+                                state.finish(&key);
+                            }
+                        }
+                        Err(e) => {
+                            inc.reread_failures += 1;
+                            if inc.reread_failures >= NODE_EXPORTER_MAX_REREAD_FAILURES {
+                                let why = format!(
+                                    "could not re-read the alert after {} attempts ({e}) — \
+                                     escalating as still open (unconfirmed)",
+                                    inc.reread_failures
+                                );
+                                escalate(inc, &why);
+                                incidents.remove(&key);
+                                state.finish(&key);
+                            } else {
+                                note(
+                                    LogLevel::Warn,
+                                    format!(
+                                        "node exporter: could not re-read {}, retrying: {e}",
+                                        inc.alert_id
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+
+                // 4. New alerts, on call only (checked at first sighting).
+                let (on_call, reason) = node_exporter_on_call_decision(
+                    oncall::is_on_call(&auth, &schedule_id, &atlassian_id).map_err(|e| e.to_string()),
+                );
+                if last_on_call != Some(on_call) {
+                    note(if on_call { LogLevel::Info } else { LogLevel::Warn }, reason);
+                    last_on_call = Some(on_call);
+                }
+                if on_call {
+                    match alerts::fetch_latest(&auth, cfg.fetch_count.max(1)) {
+                        Ok(list) => {
+                            let mut claimed = 0usize;
+                            for listed in &list {
+                                if !nef::claims(listed, &cfg, &reaper_cfg, &unhealthy_cfg, &grafana_cfg) {
+                                    continue;
+                                }
+                                if reaper::alert_is_closed(&listed.status) || seen.contains(&listed.id) {
+                                    continue;
+                                }
+                                // The list omits `description`, where the
+                                // application, account and region live.
+                                let alert = match alerts::fetch_alert(&auth, &listed.id) {
+                                    Ok(a) => a,
+                                    Err(e) => {
+                                        note_once(
+                                            &listed.id,
+                                            LogLevel::Warn,
+                                            format!(
+                                                "node exporter: could not read {} in full: {e} — \
+                                                 will retry next poll",
+                                                listed.id
+                                            ),
+                                        );
+                                        continue;
+                                    }
+                                };
+                                if alert.acknowledged {
+                                    note(
+                                        LogLevel::Info,
+                                        format!(
+                                            "node exporter: {} is already acknowledged — leaving it \
+                                             to whoever took it",
+                                            alert.id
+                                        ),
+                                    );
+                                    seen.insert(alert.id.clone());
+                                    continue;
+                                }
+                                let subject = match nef::parse_subject(&alert) {
+                                    Ok(s) => s,
+                                    Err(why) => {
+                                        note(
+                                            LogLevel::Warn,
+                                            format!(
+                                                "node exporter: {} — {why}; refusing, nothing done \
+                                                 (it keeps ringing for a person)",
+                                                alert.id
+                                            ),
+                                        );
+                                        seen.insert(alert.id.clone());
+                                        continue;
+                                    }
+                                };
+                                let key = nef::incident_key(&subject);
+                                let path = nef::path_for(&subject.app, &cfg);
+                                // The key is claimed in the shared in-flight set
+                                // before anything is counted, so a manual run on
+                                // the same application blocks this one.
+                                let key_claim = if state.is_running(&key) {
+                                    None
+                                } else {
+                                    match claim_in_flight(&in_flight, &format!("node_exporter:{key}")) {
+                                        Some(g) => Some(g),
+                                        None => {
+                                            note_once(
+                                                &alert.id,
+                                                LogLevel::Warn,
+                                                format!(
+                                                    "node exporter: {} — {key} is already being \
+                                                     worked on elsewhere; will look again next poll",
+                                                    alert.id
+                                                ),
+                                            );
+                                            continue;
+                                        }
+                                    }
+                                };
+                                let begun = state.begin(&alert.id, &key, path, now_ms);
+                                seen.insert(alert.id.clone());
+                                match begun {
+                                    nef::Begin::LeaveAlone => {
+                                        note(
+                                            LogLevel::Warn,
+                                            format!(
+                                                "node exporter: {} — {key} has reached its \
+                                                 occurrence limit in the window; not acknowledged, \
+                                                 nothing done (a person should look)",
+                                                alert.id
+                                            ),
+                                        );
+                                        continue;
+                                    }
+                                    nef::Begin::Duplicate => {
+                                        if let Err(e) = alerts::acknowledge_alert(&auth, &alert.id) {
+                                            note(
+                                                LogLevel::Warn,
+                                                format!("node exporter: could not acknowledge {}: {e}", alert.id),
+                                            );
+                                        }
+                                        note(
+                                            LogLevel::Info,
+                                            format!(
+                                                "node exporter: {} acknowledged — {key} already has \
+                                                 an incident running; ignored",
+                                                alert.id
+                                            ),
+                                        );
+                                        continue;
+                                    }
+                                    nef::Begin::Started => {
+                                        // Acknowledge FIRST, before any AWS work.
+                                        if let Err(e) = alerts::acknowledge_alert(&auth, &alert.id) {
+                                            note(
+                                                LogLevel::Warn,
+                                                format!(
+                                                    "node exporter: could not acknowledge {}: {e} — \
+                                                     carrying on",
+                                                    alert.id
+                                                ),
+                                            );
+                                        }
+                                    }
+                                }
+                                claimed += 1;
+                                note(
+                                    LogLevel::Warn,
+                                    format!(
+                                        "node exporter: {} — {} in {}: acknowledged, {}",
+                                        alert.id,
+                                        subject.app,
+                                        subject.env,
+                                        if path == nef::PathKind::Refresh {
+                                            "instance refresh path"
+                                        } else {
+                                            "probe + playbook path"
+                                        }
+                                    ),
+                                );
+                                let mut inc = NeIncident {
+                                    alert_id: alert.id.clone(),
+                                    subject: subject.clone(),
+                                    path,
+                                    ctx: None,
+                                    refreshes: Vec::new(),
+                                    refresh_done: false,
+                                    awaiting_batch: None,
+                                    deployed: false,
+                                    reread_pending: false,
+                                    reread_failures: 0,
+                                    escalated: false,
+                                    _claims: key_claim.into_iter().collect(),
+                                };
+                                if !nef::is_safe_token(subject.app.trim())
+                                    || !nef::is_safe_token(subject.env.trim())
+                                {
+                                    escalate(&mut inc, "the application or environment is not a plain word; refusing");
+                                    state.finish(&key);
+                                    continue;
+                                }
+                                let ctx = match node_exporter_context(&mode, &app_config, &subject) {
+                                    Ok(c) => c,
+                                    Err(why) => {
+                                        escalate(&mut inc, &why);
+                                        state.finish(&key);
+                                        continue;
+                                    }
+                                };
+                                inc.ctx = Some(ctx.clone());
+                                let ids = match node_exporter_list_instances(&ctx, &subject) {
+                                    Ok(v) if v.is_empty() => {
+                                        escalate(
+                                            &mut inc,
+                                            &format!(
+                                                "no running instance tagged ApplicationName={} \
+                                                 MMODAL_ENV={}",
+                                                subject.app, subject.env
+                                            ),
+                                        );
+                                        state.finish(&key);
+                                        continue;
+                                    }
+                                    Ok(v) => v,
+                                    Err(why) => {
+                                        escalate(&mut inc, &format!("could not list the instances: {why}"));
+                                        state.finish(&key);
+                                        continue;
+                                    }
+                                };
+                                // Every host is claimed; one already being
+                                // worked on elsewhere is left out and pages.
+                                let mut free: Vec<String> = Vec::new();
+                                let mut held: Vec<String> = Vec::new();
+                                for id in &ids {
+                                    match claim_in_flight(&in_flight, &format!("instance:{id}")) {
+                                        Some(g) => {
+                                            inc._claims.push(g);
+                                            free.push(id.clone());
+                                        }
+                                        None => held.push(id.clone()),
+                                    }
+                                }
+                                match path {
+                                    nef::PathKind::Refresh => {
+                                        // EC2/ASG API only. SSM is never consulted
+                                        // here: no probe, no reachability check.
+                                        if !held.is_empty() {
+                                            let why = format!(
+                                                "{} already being worked on elsewhere; the refresh \
+                                                 is refused",
+                                                held.join(", ")
+                                            );
+                                            escalate(&mut inc, &why);
+                                            state.finish(&key);
+                                            continue;
+                                        }
+                                        let groups = match node_exporter_refresh_groups(&ctx, &free) {
+                                            Ok(g) => g,
+                                            Err(why) => {
+                                                escalate(&mut inc, &why);
+                                                state.finish(&key);
+                                                continue;
+                                            }
+                                        };
+                                        let mut failed: Option<String> = None;
+                                        for group in &groups {
+                                            match start_instance_refresh(&ctx.profile, &ctx.region, group, &mode) {
+                                                Ok(rid) => {
+                                                    note(
+                                                        LogLevel::Warn,
+                                                        format!(
+                                                            "node exporter: {} — started instance \
+                                                             refresh {rid} on {group}",
+                                                            inc.alert_id
+                                                        ),
+                                                    );
+                                                    inc.refreshes.push((group.clone(), Some(rid)));
+                                                }
+                                                // Already coming: tracked, not paged.
+                                                Err(e) if e.contains("InstanceRefreshInProgress") => {
+                                                    note(
+                                                        LogLevel::Warn,
+                                                        format!(
+                                                            "node exporter: {} — a refresh is already \
+                                                             running on {group}; tracking it",
+                                                            inc.alert_id
+                                                        ),
+                                                    );
+                                                    inc.refreshes.push((group.clone(), None));
+                                                }
+                                                Err(e) => {
+                                                    failed = Some(format!(
+                                                        "instance refresh of {group} failed to start: {e}"
+                                                    ));
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        state.refresh_started(&key, &groups, now_ms);
+                                        if let Some(why) = failed {
+                                            // Never retried: the failed start is
+                                            // the refresh's end.
+                                            state.refresh_finished(&key, false, now_ms);
+                                            if state.take_escalation(&key) {
+                                                escalate(&mut inc, &why);
+                                            }
+                                            state.finish(&key);
+                                            continue;
+                                        }
+                                        incidents.insert(key.clone(), inc);
+                                    }
+                                    nef::PathKind::Playbook => {
+                                        let sweep = node_exporter_probe_hosts(&ctx, &free, &cfg);
+                                        for (id, why) in &sweep.unhealthy {
+                                            note(
+                                                LogLevel::Warn,
+                                                format!("node exporter: {} — {id} unhealthy: {why}", inc.alert_id),
+                                            );
+                                        }
+                                        let mut not_reached: Vec<String> = sweep
+                                            .unreachable
+                                            .iter()
+                                            .map(|(id, why)| format!("{id} ({why})"))
+                                            .collect();
+                                        not_reached.extend(held.iter().map(|id| format!("{id} (being worked on elsewhere)")));
+                                        if !not_reached.is_empty() {
+                                            // Escalate at once; the reachable
+                                            // hosts are still fixed.
+                                            let why = format!(
+                                                "not deployed to — SSM could not reach, or another \
+                                                 run holds: {}",
+                                                not_reached.join("; ")
+                                            );
+                                            escalate(&mut inc, &why);
+                                        }
+                                        let unhealthy: Vec<String> =
+                                            sweep.unhealthy.iter().map(|(id, _)| id.clone()).collect();
+                                        if sweep.healthy.is_empty() && unhealthy.is_empty() {
+                                            // Nothing reachable: the escalation
+                                            // above is all there is to do.
+                                            state.finish(&key);
+                                            continue;
+                                        }
+                                        if unhealthy.is_empty() {
+                                            note(
+                                                LogLevel::Info,
+                                                format!(
+                                                    "node exporter: {} — every reachable host is \
+                                                     healthy; nothing to deploy, the alert has {} \
+                                                     minute(s) to clear",
+                                                    inc.alert_id, cfg.settle_mins
+                                                ),
+                                            );
+                                            state.start_settle(&key, now_ms);
+                                        } else {
+                                            state.set_unhealthy(&key, &unhealthy);
+                                            dispatch(&mut state, &mut inc, &key, 1, now_ms);
+                                        }
+                                        incidents.insert(key.clone(), inc);
+                                    }
+                                }
+                            }
+                            note(
+                                LogLevel::Debug,
+                                format!(
+                                    "node exporter: polled {} alert(s), {claimed} started, {} \
+                                     incident(s) running",
+                                    list.len(),
+                                    incidents.len()
+                                ),
+                            );
+                        }
+                        Err(e) => note_once(
+                            "feed",
+                            LogLevel::Warn,
+                            format!("node exporter: could not read the alert feed: {e}"),
+                        ),
+                    }
+                }
+
+                // Sleep, but wake for a deploy reply. A closed channel (the
+                // app is going away) must not turn this into a busy loop.
+                match reply_rx.recv_timeout(poll) {
+                    Ok(r) => replies.push(r),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(poll),
+                }
+            }
+        });
+        NodeExporterRuntime { rx, reply_tx, _handle: handle }
     }
 
     /// What the disk-grow poll thread tells the UI.
@@ -69837,7 +71055,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
 
         #[test]
         fn ticking_reaper_down_narrows_the_log_to_that_script() {
-            let only_reaper = OnCallFilters { reaper_down: true, pingdom: false, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false, agent_remediation: false };
+            let only_reaper = OnCallFilters { reaper_down: true, pingdom: false, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false, agent_remediation: false, node_exporter: false };
             assert!(only_reaper.any());
             assert!(only_reaper.includes(LogSource::ReaperDown));
             assert!(!only_reaper.includes(LogSource::App));
@@ -69848,7 +71066,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             // The popup shuts as soon as it is used, so without this the only
             // evidence that most of the log is being hidden is the log being
             // short — which reads as the app having stopped logging.
-            assert_eq!(OnCallFilters { reaper_down: true, pingdom: false, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false, agent_remediation: false }.label(), "Sources: Reaper Down");
+            assert_eq!(OnCallFilters { reaper_down: true, pingdom: false, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false, agent_remediation: false, node_exporter: false }.label(), "Sources: Reaper Down");
         }
 
         #[test]
@@ -69869,7 +71087,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
 
             // And that tag is what the dropdown filters on — asserted through
             // the same predicate the panel uses, not a reimplementation of it.
-            let only_reaper = OnCallFilters { reaper_down: true, pingdom: false, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false, agent_remediation: false };
+            let only_reaper = OnCallFilters { reaper_down: true, pingdom: false, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false, agent_remediation: false, node_exporter: false };
             let kept: Vec<&str> = app
                 .logs
                 .iter()
@@ -69884,7 +71102,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             // The two filters are independent and both on screen. A DEBUG
             // reaper line with DEBUG unticked stays hidden, the same as any
             // other DEBUG line.
-            let only_reaper = OnCallFilters { reaper_down: true, pingdom: false, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false, agent_remediation: false };
+            let only_reaper = OnCallFilters { reaper_down: true, pingdom: false, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false, agent_remediation: false, node_exporter: false };
             let mut levels = LogFilters::default();
             levels.set_verbosity_low();
             assert!(!levels.includes(LogLevel::Debug));
@@ -72931,7 +74149,7 @@ drwxr-xr-x 5 user user 4096 Jan 10 12:00 ..
 
         #[test]
         fn the_on_call_filter_can_narrow_the_log_to_pingdom() {
-            let only_pingdom = OnCallFilters { reaper_down: false, pingdom: true, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false, agent_remediation: false };
+            let only_pingdom = OnCallFilters { reaper_down: false, pingdom: true, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false, agent_remediation: false, node_exporter: false };
             assert!(only_pingdom.includes(LogSource::Pingdom));
             assert!(!only_pingdom.includes(LogSource::ReaperDown));
             assert!(!only_pingdom.includes(LogSource::App));
@@ -72941,7 +74159,7 @@ drwxr-xr-x 5 user user 4096 Jan 10 12:00 ..
         #[test]
         fn nothing_ticked_still_shows_the_pingdom_lines() {
             // A dropdown nobody opens must not remove anything from view.
-            let none = OnCallFilters { reaper_down: false, pingdom: false, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false, agent_remediation: false };
+            let none = OnCallFilters { reaper_down: false, pingdom: false, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false, agent_remediation: false, node_exporter: false };
             assert!(none.includes(LogSource::Pingdom));
             assert!(none.includes(LogSource::ReaperDown));
             assert!(none.includes(LogSource::App));
@@ -72950,7 +74168,7 @@ drwxr-xr-x 5 user user 4096 Jan 10 12:00 ..
 
         #[test]
         fn both_ticked_shows_both_and_says_so() {
-            let both = OnCallFilters { reaper_down: true, pingdom: true, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false, agent_remediation: false };
+            let both = OnCallFilters { reaper_down: true, pingdom: true, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false, agent_remediation: false, node_exporter: false };
             assert!(both.includes(LogSource::Pingdom));
             assert!(both.includes(LogSource::ReaperDown));
             assert!(!both.includes(LogSource::App));
@@ -73212,6 +74430,7 @@ drwxr-xr-x 5 user user 4096 Jan 10 12:00 ..
                 "jira=",
                 "cassandra",
                 "disk_grow",
+                "node_exporter_fix",
             ] {
                 assert!(
                     !line.contains(banned),
@@ -73228,6 +74447,7 @@ drwxr-xr-x 5 user user 4096 Jan 10 12:00 ..
                 ("log_jira", "gates: jira="),
                 ("log_cassandra", "gates: cassandra_cert="),
                 ("log_disk_grow", "gates: disk_grow="),
+                ("log_node_exporter", "gates: node_exporter_fix="),
             ] {
                 assert!(body.contains(text), "{text:?} must still be reported");
                 assert!(body.contains(helper), "{helper} must exist to carry it");
@@ -82032,6 +83252,229 @@ fed_expire = 4000000000
                 "one tick buys one run: it is spent when the run ends"
             );
             assert!(start.contains("Mode::Live"), "live mode only");
+        }
+
+
+        // ---- node-exporter watcher (Task 6) ----
+
+        /// The node-exporter poll thread, production code only: from its
+        /// signature to the runtime it returns.
+        fn ne_poll_src() -> &'static str {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let body = method_body(src, "fn start_node_exporter_poll(");
+            let end = body
+                .find("NodeExporterRuntime { rx, reply_tx, _handle: handle }")
+                .expect("the poll's end");
+            &body[..end]
+        }
+
+        fn ne_prod_fn(signature: &str) -> &'static str {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let start = src.find(signature).unwrap_or_else(|| panic!("no {signature}"));
+            let rest = &src[start + signature.len()..];
+            // These helpers sit at module level (4 spaces), so the next item
+            // at that indentation is where one ends.
+            let end = rest.find("\n    fn ").unwrap_or(rest.len());
+            &src[start..start + signature.len() + end]
+        }
+
+        #[test]
+        fn node_exporter_poll_acknowledges_only_after_begin_accepts() {
+            let body = ne_poll_src();
+            let begin = body.find("state.begin(").expect("the occurrence count");
+            let parse = body.find("nef::parse_subject(").expect("the subject parse");
+            assert!(parse < begin, "the subject is read before anything is counted");
+            let mut from = 0;
+            let mut acks = 0;
+            while let Some(rel) = body[from..].find("alerts::acknowledge_alert(") {
+                let at = from + rel;
+                assert!(at > begin, "every acknowledge comes after state.begin");
+                acks += 1;
+                from = at + 1;
+            }
+            assert_eq!(acks, 2, "one for a duplicate, one for a started incident");
+            let started = body.find("nef::Begin::Started =>").expect("the started arm");
+            let first_work = body.find("node_exporter_context(").expect("the account context");
+            let ack_started = body[started..].find("alerts::acknowledge_alert(").expect("ack") + started;
+            assert!(ack_started < first_work, "acknowledge FIRST, before any AWS work");
+        }
+
+        #[test]
+        fn node_exporter_poll_never_acknowledges_a_left_alone_alert() {
+            let body = ne_poll_src();
+            let leave = body.find("nef::Begin::LeaveAlone =>").expect("the left-alone arm");
+            let dup = body.find("nef::Begin::Duplicate =>").expect("the duplicate arm");
+            assert!(leave < dup, "left-alone is decided first");
+            let arm = &body[leave..dup];
+            assert!(!arm.contains("acknowledge_alert"), "{arm}");
+            assert!(!arm.contains("escalate("), "{arm}");
+            assert!(arm.contains("LogLevel::Warn") && arm.contains("continue"), "{arm}");
+        }
+
+        #[test]
+        fn node_exporter_refresh_path_never_calls_ssm() {
+            let forbidden = ["exec_remote_command", "ssm_send_command", "probe_command", "node_exporter_probe_hosts"];
+            let body = ne_poll_src();
+            assert_eq!(body.matches("nef::PathKind::Refresh =>").count(), 1);
+            let refresh = body.find("nef::PathKind::Refresh =>").unwrap();
+            let playbook = body.find("nef::PathKind::Playbook =>").expect("the playbook arm");
+            assert!(refresh < playbook);
+            let arm = &body[refresh..playbook];
+            assert!(arm.contains("start_instance_refresh("), "the refresh arm refreshes");
+            for f in forbidden {
+                assert!(!arm.contains(f), "the refresh arm must not use {f}");
+            }
+            for helper in ["fn node_exporter_refresh_groups(", "fn node_exporter_refresh_statuses("] {
+                let h = ne_prod_fn(helper);
+                for f in forbidden {
+                    assert!(!h.contains(f), "{helper} must not use {f}");
+                }
+            }
+            // and the refresh watch in the poll goes through the SSM-free helper
+            assert!(body.contains("node_exporter_refresh_statuses("));
+        }
+
+        #[test]
+        fn node_exporter_poll_refuses_a_template_subject() {
+            let body = ne_poll_src();
+            let parse = body.find("nef::parse_subject(").expect("the subject parse");
+            let err = body[parse..].find("Err(why) =>").expect("the refusal arm") + parse;
+            let cont = body[err..].find("continue;").expect("it stops") + err;
+            let arm = &body[err..cont];
+            assert!(arm.contains("LogLevel::Warn"), "one Warn: {arm}");
+            assert!(arm.contains("seen.insert("), "marked seen so it is said once: {arm}");
+            assert!(!arm.contains("acknowledge_alert") && !arm.contains("escalate("), "{arm}");
+            let begin = body.find("state.begin(").unwrap();
+            assert!(cont < begin, "refused before anything is counted");
+        }
+
+        #[test]
+        fn node_exporter_escalates_with_escalate_by_assigning_once() {
+            let body = ne_poll_src();
+            assert_eq!(
+                body.matches("escalate_by_assigning(").count(),
+                1,
+                "one call site, inside the spawned escalate closure"
+            );
+            let call = body.find("escalate_by_assigning(").unwrap();
+            let spawn = body[..call].rfind("std::thread::spawn(").expect("spawned");
+            assert!(body[spawn..call].len() < 400, "spawned, never blocking the poll");
+            assert!(body.contains("if inc.escalated {"), "at most once per incident");
+            // The two state-machine signals are read through take_escalation,
+            // never through BatchNext::Escalate's value.
+            assert!(body.matches("state.take_escalation(").count() >= 2);
+            let arm = body.find("nef::BatchNext::Escalate =>").expect("the arm");
+            let arm_text = &body[arm..arm + 300];
+            assert!(!arm_text.contains("escalate(&mut"), "{arm_text}");
+            assert!(body.contains("nef::Step::EscalateRefreshCeiling { key }"));
+            for helper in [
+                "fn node_exporter_refresh_groups(",
+                "fn node_exporter_refresh_statuses(",
+                "fn node_exporter_probe_hosts(",
+                "fn node_exporter_context(",
+                "fn node_exporter_list_instances(",
+            ] {
+                assert!(!ne_prod_fn(helper).contains("escalate_by_assigning"), "{helper}");
+            }
+        }
+
+        #[test]
+        fn node_exporter_log_never_carries_the_vault_password() {
+            let body = ne_poll_src();
+            for banned in ["ansible_vault_password", "vault_password", "password"] {
+                assert!(!body.contains(banned), "the poll must not touch {banned:?}");
+            }
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let ev = src.find("enum NodeExporterEvent {").expect("the event type");
+            let ev_end = src[ev..].find("\n    }").unwrap() + ev;
+            assert!(!src[ev..ev_end].to_lowercase().contains("password"), "no event carries it");
+            let drain = method_body(src, "fn poll_node_exporter_events(");
+            assert!(!drain.contains("ansible_vault_password"));
+        }
+
+        #[test]
+        fn the_node_exporter_source_is_visible_only_to_listed_users() {
+            let only = OnCallFilters { node_exporter: true, ..Default::default() };
+            assert!(only.includes(LogSource::NodeExporter));
+            assert!(!only.includes(LogSource::Grafana));
+            assert_eq!(only.label(), "Sources: Node Exporter");
+            let mut features = ec2_manager::features::Features::default();
+            features.node_exporter_fix.allowed_users = vec!["bconrad".to_string()];
+            let vis = LogVisibility::for_user(&features, "bconrad");
+            assert!(vis.shows(LogSource::NodeExporter) && vis.any_source());
+            assert!(!features.node_exporter_fix.enabled, "listed, not enabled, still reads it");
+            let stranger = LogVisibility::for_user(&features, "someone-else");
+            assert!(!stranger.shows(LogSource::NodeExporter));
+            features.node_exporter_fix.allowed_users = vec!["*".to_string()];
+            let wild = LogVisibility::for_user(&features, "bconrad");
+            assert!(!wild.shows(LogSource::NodeExporter), "'*' is not honoured");
+        }
+
+        #[test]
+        fn node_exporter_on_call_decision_fails_closed() {
+            assert!(node_exporter_on_call_decision(Ok(true)).0);
+            assert!(!node_exporter_on_call_decision(Ok(false)).0);
+            let (on, msg) = node_exporter_on_call_decision(Err("boom".to_string()));
+            assert!(!on, "a failed lookup counts as off call");
+            assert!(msg.contains("boom"));
+        }
+
+        #[test]
+        fn the_node_exporter_gate_names_each_dark_state() {
+            use ec2_manager::features::NodeExporterFixFeature;
+            let live = Mode::Live;
+            let mut cfg = NodeExporterFixFeature::default();
+            let (armed, lines) = node_exporter_gate_report(&live, &cfg, "me", true, Some("acct"));
+            assert!(!armed && lines[0].1.contains("node_exporter_fix.enabled is false"));
+
+            cfg.enabled = true;
+            let (armed, lines) = node_exporter_gate_report(&live, &cfg, "me", true, Some("acct"));
+            assert!(!armed && lines[0].1.contains("not on node_exporter_fix.allowed_users"));
+            cfg.allowed_users = vec!["*".to_string()];
+            let (armed, _) = node_exporter_gate_report(&live, &cfg, "me", true, Some("acct"));
+            assert!(!armed, "'*' is not honoured");
+
+            cfg.allowed_users = vec!["me".to_string()];
+            let (armed, lines) = node_exporter_gate_report(&live, &cfg, "me", true, Some("acct"));
+            assert!(!armed && lines[0].1.contains("title_contains"), "{lines:?}");
+            cfg.title_contains = vec![" ".to_string()];
+            let (armed, _) = node_exporter_gate_report(&live, &cfg, "me", true, Some("acct"));
+            assert!(!armed, "a blank title names nothing");
+
+            cfg.title_contains = vec!["Cassandra-Missing-Node-Exporter-Info".to_string()];
+            let (armed, lines) = node_exporter_gate_report(&live, &cfg, "me", false, Some("acct"));
+            assert!(!armed && lines[0].1.contains("no JSM credentials"));
+            let (armed, lines) = node_exporter_gate_report(&live, &cfg, "me", true, None);
+            assert!(!armed && lines[0].1.contains("MY_ID"));
+            let (armed, lines) = node_exporter_gate_report(&live, &cfg, "me", true, Some("  "));
+            assert!(!armed && lines[0].1.contains("MY_ID"));
+            let (armed, lines) = node_exporter_gate_report(&Mode::Sim, &cfg, "me", true, Some("acct"));
+            assert!(!armed && lines[0].1.contains("not live"));
+
+            let (armed, lines) = node_exporter_gate_report(&live, &cfg, "me", true, Some("acct"));
+            assert!(armed);
+            let joined: String = lines.iter().map(|(_, m)| m.as_str()).collect();
+            assert!(joined.contains("ON CALL ONLY") && joined.contains("12 minute"), "{joined}");
+            assert!(!joined.contains("acct"), "the account id never appears in a log line");
+            assert!(joined.starts_with("node exporter: "), "{joined}");
+        }
+
+        /// The watcher starts from the first `update` (it has a Context to wake
+        /// the UI with when a batch must be deployed) and only when the gate
+        /// armed it in `App::new`.
+        #[test]
+        fn the_node_exporter_watcher_starts_from_the_first_update() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let update = method_body(src, "fn update(&mut self, ctx: &egui::Context");
+            assert!(update.contains("self.start_node_exporter_watcher(ctx);"));
+            assert!(update.contains("self.poll_node_exporter_events();"));
+            let start = method_body(src, "fn start_node_exporter_watcher(");
+            assert!(start.contains("self.node_exporter_start.take()"), "started once");
+            assert!(src.contains("node_exporter_gate_report("));
         }
 
     }

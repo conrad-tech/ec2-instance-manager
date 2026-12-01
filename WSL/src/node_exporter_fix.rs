@@ -512,6 +512,122 @@ impl NodeExporterState {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Helpers for the GUI poll thread (pure: JSON in, decisions out)
+// ---------------------------------------------------------------------------
+
+/// A value that may reach a shell or an `aws` argument: whitelisted, never
+/// escaped. Letters, digits, `.`, `-`, `_`; 1-64 characters.
+pub fn is_safe_token(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 64
+        && v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+/// An AWS region name as the alert states it (`us-east-1`): lower-case
+/// letters, digits and `-`, with at least one `-`. Anything else never
+/// reaches `--region`.
+pub fn is_safe_region(v: &str) -> bool {
+    (5..=32).contains(&v.len())
+        && v.contains('-')
+        && !v.starts_with('-')
+        && v.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+fn is_instance_id(v: &str) -> bool {
+    v.strip_prefix("i-")
+        .map(|h| (8..=17).contains(&h.len()) && h.chars().all(|c| c.is_ascii_hexdigit()))
+        .unwrap_or(false)
+}
+
+/// The running instances in a `describe-instances` reply whose
+/// `ApplicationName` equals `app` and `MMODAL_ENV` equals `env`, both
+/// case-insensitively (tags drift in case). Sorted, deduplicated; a malformed
+/// id is dropped. A reply that cannot be read is an `Err`, never an empty list:
+/// "no instances" escalates on its own and must not be mistaken for "could not
+/// tell". A blank `app` or `env` names nothing.
+pub fn parse_tagged_instances(raw: &str, app: &str, env: &str) -> Result<Vec<String>, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("instance listing is not JSON: {e}"))?;
+    let reservations = v
+        .get("Reservations")
+        .and_then(|r| r.as_array())
+        .ok_or_else(|| "instance listing carries no Reservations".to_string())?;
+    let (app, env) = (app.trim(), env.trim());
+    if app.is_empty() || env.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out: Vec<String> = Vec::new();
+    for inst in reservations
+        .iter()
+        .filter_map(|r| r.get("Instances").and_then(|i| i.as_array()))
+        .flatten()
+    {
+        let id = inst.get("InstanceId").and_then(|x| x.as_str()).unwrap_or("");
+        if !is_instance_id(id) {
+            continue;
+        }
+        let running = inst
+            .get("State")
+            .and_then(|s| s.get("Name"))
+            .and_then(|n| n.as_str())
+            .map(|n| n == "running")
+            .unwrap_or(false);
+        if !running {
+            continue;
+        }
+        let tag = |key: &str| -> Option<String> {
+            inst.get("Tags")?.as_array()?.iter().find_map(|t| {
+                (t.get("Key")?.as_str()? == key)
+                    .then(|| t.get("Value").and_then(|v| v.as_str()).unwrap_or("").trim().to_string())
+            })
+        };
+        let app_ok = tag("ApplicationName").is_some_and(|a| a.eq_ignore_ascii_case(app));
+        let env_ok = tag("MMODAL_ENV").is_some_and(|e| e.eq_ignore_ascii_case(env));
+        if app_ok && env_ok && !out.iter().any(|o| o == id) {
+            out.push(id.to_string());
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RefreshOverall {
+    /// Something is still running, or a status could not be read.
+    Waiting,
+    /// Every group's refresh reported `Successful`.
+    Successful,
+    /// A group's refresh ended any other way; names it.
+    Failed(String),
+}
+
+/// The refreshes of one incident taken together: `(group, status)` with
+/// `None` for a status that could not be read. Any terminal non-success fails
+/// the lot at once; an unreadable one is still waiting (the refresh ceiling
+/// bounds that), never finished.
+pub fn refresh_overall(statuses: &[(String, Option<String>)]) -> RefreshOverall {
+    const TERMINAL_BAD: [&str; 4] = ["Failed", "Cancelled", "RollbackFailed", "RollbackSuccessful"];
+    for (group, status) in statuses {
+        if let Some(s) = status {
+            if TERMINAL_BAD.contains(&s.as_str()) {
+                return RefreshOverall::Failed(format!("instance refresh of {group} ended {s}"));
+            }
+        }
+    }
+    if !statuses.is_empty()
+        && statuses
+            .iter()
+            .all(|(_, s)| s.as_deref() == Some("Successful"))
+    {
+        RefreshOverall::Successful
+    } else {
+        RefreshOverall::Waiting
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -967,5 +1083,105 @@ mod tests {
     #[test]
     fn a_zero_freshness_window_is_clamped_to_one_minute() {
         assert!(probe_command("1.0", 0).contains("NE_FRESH_MINS=1\n"));
+    }
+
+    // ---- GUI-thread helpers: tokens, regions, the instance listing, refresh status ----
+
+    #[test]
+    fn a_shell_token_is_a_plain_word() {
+        for ok in ["Cassandra", "dev1", "PROD-ONE", "app_x.2"] {
+            assert!(is_safe_token(ok), "{ok}");
+        }
+        for bad in ["", " ", "a b", "a;b", "$(id)", "`x`", "a'b", "{{x}}", "a/b", "a\nb"] {
+            assert!(!is_safe_token(bad), "{bad:?}");
+        }
+        assert!(!is_safe_token(&"a".repeat(65)));
+    }
+
+    #[test]
+    fn a_region_must_look_like_one() {
+        assert!(is_safe_region("us-east-1"));
+        assert!(is_safe_region("ap-southeast-2"));
+        for bad in ["", "us east 1", "US-EAST-1", "us-east-1;id", "--profile", "x", "{{r}}"] {
+            assert!(!is_safe_region(bad), "{bad:?}");
+        }
+    }
+
+    const LISTING: &str = r#"{"Reservations":[
+      {"Instances":[
+        {"InstanceId":"i-0bbbbbbbbbbbbbbb2","State":{"Name":"running"},
+         "Tags":[{"Key":"ApplicationName","Value":"Cassandra"},{"Key":"MMODAL_ENV","Value":"dev1"}]},
+        {"InstanceId":"i-0aaaaaaaaaaaaaaa1","State":{"Name":"running"},
+         "Tags":[{"Key":"ApplicationName","Value":"cassandra"},{"Key":"MMODAL_ENV","Value":"DEV1"}]}
+      ]},
+      {"Instances":[
+        {"InstanceId":"i-0ccccccccccccccc3","State":{"Name":"running"},
+         "Tags":[{"Key":"ApplicationName","Value":"Cassandra"},{"Key":"MMODAL_ENV","Value":"DEV2"}]},
+        {"InstanceId":"i-0ddddddddddddddd4","State":{"Name":"stopped"},
+         "Tags":[{"Key":"ApplicationName","Value":"Cassandra"},{"Key":"MMODAL_ENV","Value":"DEV1"}]},
+        {"InstanceId":"i-0eeeeeeeeeeeeeee5","State":{"Name":"running"},
+         "Tags":[{"Key":"ApplicationName","Value":"Cassandra-reaper"},{"Key":"MMODAL_ENV","Value":"DEV1"}]},
+        {"InstanceId":"not-an-id","State":{"Name":"running"},
+         "Tags":[{"Key":"ApplicationName","Value":"Cassandra"},{"Key":"MMODAL_ENV","Value":"DEV1"}]},
+        {"InstanceId":"i-0aaaaaaaaaaaaaaa1","State":{"Name":"running"},
+         "Tags":[{"Key":"ApplicationName","Value":"Cassandra"},{"Key":"MMODAL_ENV","Value":"DEV1"}]}
+      ]}
+    ]}"#;
+
+    #[test]
+    fn the_listing_keeps_running_instances_with_both_tags_case_insensitively() {
+        let got = parse_tagged_instances(LISTING, " Cassandra ", "dev1").unwrap();
+        // exact app match (not a substring), running only, deduped, sorted,
+        // and a malformed id is dropped
+        assert_eq!(got, ids(&["i-0aaaaaaaaaaaaaaa1", "i-0bbbbbbbbbbbbbbb2"]));
+        assert_eq!(
+            parse_tagged_instances(LISTING, "cassandra", "dev2").unwrap(),
+            ids(&["i-0ccccccccccccccc3"])
+        );
+        assert!(parse_tagged_instances(LISTING, "kafka", "dev1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_unreadable_listing_is_an_error_not_an_empty_one() {
+        assert!(parse_tagged_instances("not json", "a", "b").is_err());
+        assert!(parse_tagged_instances(r#"{"Other":[]}"#, "a", "b").is_err());
+        assert!(parse_tagged_instances(r#"{"Reservations":[]}"#, "a", "b").unwrap().is_empty());
+        // a blank app or env names nothing rather than everything
+        assert!(parse_tagged_instances(LISTING, " ", "dev1").unwrap().is_empty());
+        assert!(parse_tagged_instances(LISTING, "Cassandra", "").unwrap().is_empty());
+    }
+
+    fn st(g: &str, s: Option<&str>) -> (String, Option<String>) {
+        (g.to_string(), s.map(str::to_string))
+    }
+
+    #[test]
+    fn refresh_overall_needs_every_group_successful() {
+        assert_eq!(
+            refresh_overall(&[st("g1", Some("Successful")), st("g2", Some("Successful"))]),
+            RefreshOverall::Successful
+        );
+        assert_eq!(
+            refresh_overall(&[st("g1", Some("Successful")), st("g2", Some("InProgress"))]),
+            RefreshOverall::Waiting
+        );
+        // unreadable is waiting, never finished (the ceiling bounds it)
+        assert_eq!(
+            refresh_overall(&[st("g1", Some("Successful")), st("g2", None)]),
+            RefreshOverall::Waiting
+        );
+        assert_eq!(refresh_overall(&[]), RefreshOverall::Waiting);
+    }
+
+    #[test]
+    fn any_terminal_failure_fails_the_refresh_at_once() {
+        for bad in ["Failed", "Cancelled", "RollbackFailed", "RollbackSuccessful"] {
+            match refresh_overall(&[st("g1", Some("InProgress")), st("g2", Some(bad))]) {
+                RefreshOverall::Failed(why) => {
+                    assert!(why.contains("g2") && why.contains(bad), "{why}")
+                }
+                other => panic!("{bad}: {other:?}"),
+            }
+        }
     }
 }
