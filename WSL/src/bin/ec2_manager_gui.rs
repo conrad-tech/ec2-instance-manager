@@ -2384,6 +2384,9 @@ mod gui {
         /// started run that prints nothing for a long time is not running.
         last_hash: u64,
         last_output_at: Instant,
+        /// The hosts and groups claimed in the shared in-flight set; released
+        /// when the run ends and this is dropped.
+        _claims: Vec<InFlightGuard>,
     }
 
     /// One playbook run within an [`AgentRemNodeRun`].
@@ -2410,6 +2413,12 @@ mod gui {
         bastion_label: String,
         /// `3 host(s) in cassandra`, for the log and the report.
         targets_desc: String,
+        /// Every instance the run will touch, as far as the loaded inventory
+        /// says: claimed as `instance:<id>` before it starts.
+        claim_ids: Vec<String>,
+        /// `ENV|app` for each whole application group: claimed as
+        /// `node_exporter:<ENV|app>`, the node-exporter watcher's own key.
+        claim_keys: Vec<String>,
     }
 
     // ---- The node-exporter watcher's playbook batch driver -----------------
@@ -2839,6 +2848,9 @@ mod gui {
         host_log_dir: String,
         timeout: Duration,
         poll: Duration,
+        /// `instance:<id>` in the shared in-flight set, held for the worker's
+        /// life so the node-exporter watcher cannot touch this host meanwhile.
+        _claims: Vec<InFlightGuard>,
     }
 
     /// One `get-command-invocation`: `(status, stdout, stderr)`.
@@ -13627,6 +13639,11 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         /// Batch tabs given up on (interrupted): never reused by the driver
         /// or by a manual Scripts run.
         node_exporter_dead_tabs: HashSet<u64>,
+        /// Every tab the driver opened, and the incident key it belongs to.
+        node_exporter_tab_keys: HashMap<u64, String>,
+        /// Tabs of ended incidents waiting for their last batch to finish
+        /// before they are closed (`close_node_exporter_incident_tabs`).
+        node_exporter_closing: HashSet<u64>,
         /// Finished remediations waiting on a notifier: the outcome code
         /// (`RE-F`/`RE-N`/`RE-K`/`RE-C`) and the alert's `createdAt`.
         /// Nothing reads this yet — wiring it to a send path is a separate,
@@ -14515,6 +14532,8 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 node_exporter_batches: HashMap::new(),
                 node_exporter_tabs: HashMap::new(),
                 node_exporter_dead_tabs: HashSet::new(),
+                node_exporter_tab_keys: HashMap::new(),
+                node_exporter_closing: HashSet::new(),
                 instance_age_notice: None,
                 instance_age_protected_lines: Vec::new(),
                 protected_alerts: std::collections::HashMap::new(),
@@ -23368,6 +23387,21 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                             }
                         }
                     }
+                    NodeExporterEvent::CloseIncidentTabs { key } => {
+                        // No reuse from here on, by the driver or by a manual
+                        // Scripts run; closed once no batch is using them.
+                        self.node_exporter_tabs.remove(&key);
+                        let tabs: Vec<u64> = self
+                            .node_exporter_tab_keys
+                            .iter()
+                            .filter(|(_, k)| **k == key)
+                            .map(|(t, _)| *t)
+                            .collect();
+                        for t in tabs {
+                            self.node_exporter_closing.insert(t);
+                            self.node_exporter_dead_tabs.insert(t);
+                        }
+                    }
                     NodeExporterEvent::Escalated { alert_id, detail, ok } => {
                         if ok {
                             self.log_node_exporter(
@@ -23387,6 +23421,27 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     }
                 }
             }
+            self.close_node_exporter_incident_tabs();
+        }
+
+        /// Close the tabs of ended incidents that no running batch is using,
+        /// and forget driver tabs that no longer exist.
+        fn close_node_exporter_incident_tabs(&mut self) {
+            let busy: HashSet<u64> = self.node_exporter_batches.values().map(|j| j.tab_id).collect();
+            for t in ne_tabs_ready_to_close(&self.node_exporter_closing, &busy) {
+                self.node_exporter_closing.remove(&t);
+                self.node_exporter_dead_tabs.remove(&t);
+                self.node_exporter_tab_keys.remove(&t);
+                if self.connections.tabs().iter().any(|c| c.id == t) {
+                    self.close_connection_tab(t);
+                    self.log_node_exporter(
+                        LogLevel::Info,
+                        format!("node exporter: closed bastion tab {t}; its incident has ended"),
+                    );
+                }
+            }
+            let live: HashSet<u64> = self.connections.tabs().iter().map(|c| c.id).collect();
+            self.node_exporter_dead_tabs.retain(|t| live.contains(t) || busy.contains(t));
         }
 
         /// Start one node-exporter batch in a bastion tab, or say why not
@@ -23493,6 +23548,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         format!("could not open a session to bastion {}", plan.bastion_id)
                     })?,
             };
+            self.node_exporter_tab_keys.insert(tab_id, key.to_string());
             self.pending_script_runs.push(PendingScriptRun {
                 tab_id,
                 steps,
@@ -28862,6 +28918,40 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             }
         }
 
+        /// What a manual node-exporter run will touch, for the in-flight claims:
+        /// the named instances (or the chosen hosts), every instance the loaded
+        /// inventory has in each whole group, and `ENV|app` for each group.
+        fn agent_rem_node_claims(
+            &self,
+            kind: ec2_manager::ansible_deploy::TargetKind,
+            text: &str,
+            selected_ids: &[String],
+            whole: &[String],
+            env_profile_id: &str,
+            env_name: &str,
+        ) -> (Vec<String>, Vec<String>) {
+            let mut ids: Vec<String> = Vec::new();
+            if kind == ec2_manager::ansible_deploy::TargetKind::InstanceId {
+                let tokens = split_target_tokens(text);
+                ids = if tokens.is_empty() { selected_ids.to_vec() } else { tokens };
+            }
+            let env = env_name.trim();
+            if let Some((inv, _)) = self.profile_inventory_cache.get(env_profile_id) {
+                for i in &inv.instances {
+                    let app = i.tags.get("ApplicationName").map(|a| a.trim().to_string()).unwrap_or_default();
+                    let in_env = instance_env(i).is_some_and(|e| e.trim().eq_ignore_ascii_case(env));
+                    if in_env && whole.iter().any(|w| w.trim().eq_ignore_ascii_case(&app)) && !ids.contains(&i.instance_id) {
+                        ids.push(i.instance_id.clone());
+                    }
+                }
+            }
+            let keys: Vec<String> = whole
+                .iter()
+                .map(|w| format!("{}|{}", env.to_ascii_uppercase(), w.trim().to_ascii_lowercase()))
+                .collect();
+            (ids, keys)
+        }
+
         /// Start a run: one worker thread per selected host for the agent
         /// reinstalls, and, when ticked, the node-exporter deploy in a
         /// bastion terminal tab. Live mode and a usable login are required
@@ -28934,6 +29024,18 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     continue;
                 }
                 let aws = aws.expect("checked above");
+                let claims = match claim_manual_hosts(&self.reaper_in_flight, std::slice::from_ref(&cand.id), &[]) {
+                    Ok(g) => g,
+                    Err(why) => {
+                        self.log_agent_remediation(LogLevel::Error, format!("{tag}: not started - {why}"));
+                        dlg.results.push(AgentRemResult {
+                            instance_id: cand.id.clone(),
+                            label,
+                            state: AgentRemState::Failed(format!("not started - {why}")),
+                        });
+                        continue;
+                    }
+                };
                 dlg.results.push(AgentRemResult {
                     instance_id: cand.id.clone(),
                     label,
@@ -28950,6 +29052,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     host_log_dir: cfg.resolved_host_log_dir(),
                     timeout: Duration::from_secs(cfg.resolved_ssm_timeout_secs()),
                     poll: Duration::from_secs(cfg.resolved_poll_secs()),
+                    _claims: claims,
                 };
                 let tx = self.proc_tx.clone();
                 let egui_ctx = self.egui_ctx.clone();
@@ -29022,6 +29125,15 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 self.agent_rem_node_failed(dlg, &rows, why);
                 return;
             }
+            // Never at the same time as the node-exporter watcher on the
+            // same hosts or application group.
+            let claims = match claim_manual_hosts(&self.reaper_in_flight, &plan.claim_ids, &plan.claim_keys) {
+                Ok(g) => g,
+                Err(why) => {
+                    self.agent_rem_node_failed(dlg, &rows, why);
+                    return;
+                }
+            };
             let base = format!(
                 "{:x}",
                 std::time::SystemTime::now()
@@ -29102,6 +29214,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 prev_done_at: None,
                 last_hash: 0,
                 last_output_at: Instant::now(),
+                _claims: claims,
             });
             for (key, label) in rows {
                 dlg.results.push(AgentRemResult {
@@ -30196,12 +30309,25 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     Vec::new()
                 };
                 let plan = if want_node {
+                    let (claim_ids, claim_keys) = match &node_targets {
+                        Ok(t) => self.agent_rem_node_claims(
+                            dlg.node.target_kind,
+                            &dlg.node.targets,
+                            &selected_ids,
+                            &t.whole,
+                            &dlg.node.env_profile_id,
+                            &dlg.node.env_name,
+                        ),
+                        Err(_) => (Vec::new(), Vec::new()),
+                    };
                     node_request.ok().map(|requests| AgentRemNodePlan {
                         requests,
                         env_profile_id: dlg.node.env_profile_id.clone(),
                         bastion_id: dlg.node.bastion_id.clone(),
                         bastion_label: node_bastion_name.clone(),
                         targets_desc: node_targets_desc.clone(),
+                        claim_ids,
+                        claim_keys,
                     })
                 } else {
                     None
@@ -54924,6 +55050,10 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             generation: u64,
         },
         Escalated { alert_id: String, detail: String, ok: bool },
+        /// The incident for `key` has ended (done, escalated or backstopped):
+        /// close the bastion tabs the driver opened for it once no batch is
+        /// using them, so no logged-in bastion shell is left open in the GUI.
+        CloseIncidentTabs { key: String },
     }
 
     /// What the main thread tells the node-exporter poll thread.
@@ -55031,6 +55161,132 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         }
     }
 
+    /// What the end of an incident hands on: its key (for its tabs) and the
+    /// duplicate alerts it acknowledged, which must not be left silent.
+    #[derive(Debug)]
+    struct NeEnded {
+        key: String,
+        duplicates: Vec<String>,
+    }
+
+    /// The duplicate alerts of an ended incident, re-read until settled.
+    struct NeDupCheck {
+        owner: String,
+        ids: Vec<String>,
+        attempts: u32,
+    }
+
+    /// Re-reads of an ended incident's duplicates allowed to fail before the
+    /// duplicate is escalated as still open (unconfirmed).
+    const NE_DUP_MAX_READS: u32 = 5;
+
+    /// Ends the incident in the state machine, taking its duplicates first
+    /// (deduplicated, in arrival order).
+    fn ne_end_state(state: &mut ec2_manager::node_exporter_fix::NodeExporterState, key: &str) -> NeEnded {
+        let mut duplicates: Vec<String> = Vec::new();
+        for d in state.duplicate_alert_ids(key) {
+            if !duplicates.contains(&d) {
+                duplicates.push(d);
+            }
+        }
+        state.finish(key);
+        NeEnded { key: key.to_string(), duplicates }
+    }
+
+    /// The one end of every incident: the state machine, the duplicates
+    /// handed on, and the host claims (held on if a batch is outstanding).
+    /// Returns the outstanding generation, if any.
+    fn ne_finish(
+        state: &mut ec2_manager::node_exporter_fix::NodeExporterState,
+        key: &str,
+        inc: Option<NeIncident>,
+        late: &mut NeLateClaims<InFlightGuard>,
+        now_ms: u64,
+        ended: &mut Vec<NeEnded>,
+    ) -> Option<u64> {
+        ended.push(ne_end_state(state, key));
+        inc.and_then(|i| ne_retire(i, late, now_ms))
+    }
+
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct NeDupDecision {
+        /// Still open, or unreadable for the last allowed time: escalate.
+        escalate: Vec<String>,
+        /// Unreadable, attempts left: read again next poll.
+        retry: Vec<String>,
+    }
+
+    /// Which duplicates of an ended incident to escalate. `Ok(true)` = open.
+    /// A closed duplicate needs nothing; an unreadable one is retried and,
+    /// at `attempt >= max`, escalated: never assumed closed.
+    fn ne_duplicate_decisions(
+        reads: &[(String, std::result::Result<bool, String>)],
+        attempt: u32,
+        max: u32,
+    ) -> NeDupDecision {
+        let mut d = NeDupDecision::default();
+        for (id, r) in reads {
+            match r {
+                Ok(true) => d.escalate.push(id.clone()),
+                Ok(false) => {}
+                Err(_) if attempt >= max => d.escalate.push(id.clone()),
+                Err(_) => d.retry.push(id.clone()),
+            }
+        }
+        d
+    }
+
+    /// Has the batch outstanding since `awaiting` gone unanswered past `cap_ms`?
+    fn ne_batch_lost(awaiting: Option<(u64, u64)>, now_ms: u64, cap_ms: u64) -> bool {
+        awaiting.is_some_and(|(_, t)| now_ms.saturating_sub(t) >= cap_ms)
+    }
+
+    /// Already taken by somebody: the flag or JSM's `acked` status.
+    fn ne_leave_acknowledged(alert: &ec2_manager::alerts::Alert) -> bool {
+        ec2_manager::disk_grow::alert_acknowledged(alert)
+    }
+
+    /// Of an ended incident's tabs, those no running batch is using.
+    fn ne_tabs_ready_to_close(closing: &HashSet<u64>, busy: &HashSet<u64>) -> Vec<u64> {
+        let mut v: Vec<u64> = closing.iter().filter(|t| !busy.contains(t)).copied().collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// A manual Fix Missing Agent Info run claims every host it will touch
+    /// (`instance:<id>`) and every whole application group (`node_exporter:
+    /// <ENV|app>`) in the shared in-flight set, all or nothing, so it and
+    /// the node-exporter watcher never run on the same hosts at once. `Err`
+    /// names the first one already held.
+    fn claim_manual_hosts(
+        set: &ReaperInFlight,
+        ids: &[String],
+        app_keys: &[String],
+    ) -> std::result::Result<Vec<InFlightGuard>, String> {
+        let mut guards = Vec::new();
+        for id in ids {
+            match claim_in_flight(set, &format!("instance:{id}")) {
+                Some(g) => guards.push(g),
+                None => {
+                    return Err(format!(
+                        "{id} is being worked on by the node-exporter watcher (or another run)"
+                    ))
+                }
+            }
+        }
+        for key in app_keys {
+            match claim_in_flight(set, &format!("node_exporter:{key}")) {
+                Some(g) => guards.push(g),
+                None => {
+                    return Err(format!(
+                        "the node-exporter watcher is handling {key}; try again when it is done"
+                    ))
+                }
+            }
+        }
+        Ok(guards)
+    }
+
     /// Ends an incident's bookkeeping. With a batch still outstanding its host
     /// claims move to `late` instead of being released; returns that
     /// generation.
@@ -55105,6 +55361,13 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     .to_string(),
             );
         }
+        if !cfg.allowed_environments.iter().any(|e| !e.trim().is_empty()) {
+            return off(
+                "node_exporter_fix.allowed_environments is empty: no alert will be handled. List \
+                 the MMODAL_ENV value(s) it may act on"
+                    .to_string(),
+            );
+        }
         if !auth_complete {
             return off("no JSM credentials resolved, so the alert feed cannot be read".to_string());
         }
@@ -55124,12 +55387,13 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     "node exporter: armed, ON CALL ONLY — polling every {}s over the {} newest \
                      alert(s); acknowledge, probe and re-run the playbook {} host(s) at a time \
                      (instance refresh for {:?}), wait {} minute(s), escalate once if the alert \
-                     is still open; titles ~{:?}",
+                     is still open; environments {:?} only; titles ~{:?}",
                     cfg.poll_secs.max(5),
                     cfg.fetch_count.max(1),
                     cfg.batch_size,
                     cfg.refresh_applications,
                     cfg.settle_mins,
+                    cfg.allowed_environments,
                     cfg.title_contains
                 ),
             )],
@@ -55376,6 +55640,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             let mut late_claims: NeLateClaims<InFlightGuard> = NeLateClaims::default();
             let late_cap_ms = NODE_EXPORTER_LATE_CLAIM_CAP.as_millis() as u64;
             let mut next_generation: u64 = 0;
+            let mut dup_checks: Vec<NeDupCheck> = Vec::new();
 
             let send = |ev: NodeExporterEvent| {
                 let _ = tx.send(ev);
@@ -55391,8 +55656,23 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     note(level, message);
                 }
             };
-            // The one escalation path: at most once per incident, spawned
-            // (two HTTP calls must not stall the watcher), never retried.
+            // The one escalation send: spawned (two HTTP calls must not stall
+            // the watcher), never retried. Callers decide it is due once.
+            let escalate_id = |alert_id: &str| {
+                let (tx2, auth2, id, c2) =
+                    (tx.clone(), auth.clone(), alert_id.to_string(), egui_ctx.clone());
+                std::thread::spawn(move || {
+                    let (ok, detail) = match escalate_by_assigning(&auth2, &id) {
+                        Ok(what) => (true, what),
+                        Err(reason) => (false, reason),
+                    };
+                    let _ = tx2.send(NodeExporterEvent::Escalated { alert_id: id, detail, ok });
+                    if let Some(c) = c2 {
+                        c.request_repaint();
+                    }
+                });
+            };
+            // An incident's escalation: at most once per incident.
             let escalate = |inc: &mut NeIncident, why: &str| {
                 if inc.escalated {
                     note(
@@ -55407,18 +55687,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 }
                 inc.escalated = true;
                 note(LogLevel::Error, format!("node exporter: {} — {why}; escalating", inc.alert_id));
-                let (tx2, auth2, id, c2) =
-                    (tx.clone(), auth.clone(), inc.alert_id.clone(), egui_ctx.clone());
-                std::thread::spawn(move || {
-                    let (ok, detail) = match escalate_by_assigning(&auth2, &id) {
-                        Ok(what) => (true, what),
-                        Err(reason) => (false, reason),
-                    };
-                    let _ = tx2.send(NodeExporterEvent::Escalated { alert_id: id, detail, ok });
-                    if let Some(c) = c2 {
-                        c.request_repaint();
-                    }
-                });
+                escalate_id(&inc.alert_id);
             };
             // Sends the incident's next batch, if there is one.
             let dispatch = |state: &mut nef::NodeExporterState,
@@ -55460,50 +55729,12 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 }
                 let now_ms = monotonic_ms(started);
 
-                // 1. The deploy driver's answers, and the backstop for one
-                //    that never comes.
+                let mut ended: Vec<NeEnded> = Vec::new();
+
+                // 1. The deploy driver's answers FIRST (a reply that waited
+                //    out a pause must count), then the backstop for a batch
+                //    still unanswered.
                 replies.extend(reply_rx.try_iter());
-                let lost: Vec<String> = incidents
-                    .iter()
-                    .filter(|(_, i)| {
-                        i.awaiting_batch
-                            .is_some_and(|(_, t)| now_ms.saturating_sub(t) >= reply_cap_ms)
-                    })
-                    .map(|(k, _)| k.clone())
-                    .collect();
-                for key in lost {
-                    if let Some(mut inc) = incidents.remove(&key) {
-                        let why = format!(
-                            "no answer from the deploy driver in {} minute(s); nothing more is \
-                             deployed",
-                            reply_cap_ms / 60_000
-                        );
-                        escalate(&mut inc, &why);
-                        state.finish(&key);
-                        // The run may still be going: its hosts stay claimed
-                        // until its reply, or the 6h cap.
-                        if let Some(g) = ne_retire(inc, &mut late_claims, now_ms) {
-                            note(
-                                LogLevel::Warn,
-                                format!(
-                                    "node exporter: {key} — batch g{g} still outstanding; its hosts \
-                                     stay claimed until its reply or {} hour(s)",
-                                    late_cap_ms / 3_600_000
-                                ),
-                            );
-                        }
-                    }
-                }
-                for g in late_claims.expire(now_ms, late_cap_ms) {
-                    note(
-                        LogLevel::Warn,
-                        format!(
-                            "node exporter: no reply for batch g{g} after {} hour(s); its hosts \
-                             are released",
-                            late_cap_ms / 3_600_000
-                        ),
-                    );
-                }
                 for reply in replies.drain(..) {
                     let NodeExporterReply::BatchDone { key, generation, clean } = reply;
                     let awaiting = incidents.get(&key).and_then(|i| i.awaiting_batch);
@@ -55532,10 +55763,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     let next = state.batch_done(&key, clean, now_ms);
                     if state.take_escalation(&key) {
                         escalate(inc, "the playbook failed twice on the same batch; the remaining batches are stopped");
-                        if let Some(i) = incidents.remove(&key) {
-                                ne_retire(i, &mut late_claims, now_ms);
-                            }
-                        state.finish(&key);
+                        ne_finish(&mut state, &key, incidents.remove(&key), &mut late_claims, now_ms, &mut ended);
                         continue;
                     }
                     match next {
@@ -55559,6 +55787,47 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                             format!("node exporter: {} — batch reply after the incident ended; ignored", inc.alert_id),
                         ),
                     }
+                }
+                let lost: Vec<String> = incidents
+                    .iter()
+                    .filter(|(_, i)| {
+                        ne_batch_lost(i.awaiting_batch, now_ms, reply_cap_ms)
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for key in lost {
+                    if let Some(mut inc) = incidents.remove(&key) {
+                        let why = format!(
+                            "no answer from the deploy driver in {} minute(s); nothing more is \
+                             deployed",
+                            reply_cap_ms / 60_000
+                        );
+                        escalate(&mut inc, &why);
+                        // The run may still be going: its hosts stay claimed
+                        // until its reply, or the 6h cap.
+                        if let Some(g) =
+                            ne_finish(&mut state, &key, Some(inc), &mut late_claims, now_ms, &mut ended)
+                        {
+                            note(
+                                LogLevel::Warn,
+                                format!(
+                                    "node exporter: {key} — batch g{g} still outstanding; its hosts \
+                                     stay claimed until its reply or {} hour(s)",
+                                    late_cap_ms / 3_600_000
+                                ),
+                            );
+                        }
+                    }
+                }
+                for g in late_claims.expire(now_ms, late_cap_ms) {
+                    note(
+                        LogLevel::Warn,
+                        format!(
+                            "node exporter: no reply for batch g{g} after {} hour(s); its hosts \
+                             are released",
+                            late_cap_ms / 3_600_000
+                        ),
+                    );
                 }
 
                 // 2. Refresh progress (EC2/ASG API only).
@@ -55596,10 +55865,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                             if state.take_escalation(&key) {
                                 escalate(inc, &why);
                             }
-                            if let Some(i) = incidents.remove(&key) {
-                                ne_retire(i, &mut late_claims, now_ms);
-                            }
-                            state.finish(&key);
+                            ne_finish(&mut state, &key, incidents.remove(&key), &mut late_claims, now_ms, &mut ended);
                         }
                     }
                 }
@@ -55615,8 +55881,10 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                     cfg.refresh_ceiling_mins
                                 );
                                 escalate(&mut inc, &why);
+                                ne_finish(&mut state, &key, Some(inc), &mut late_claims, now_ms, &mut ended);
+                            } else {
+                                ne_finish(&mut state, &key, None, &mut late_claims, now_ms, &mut ended);
                             }
-                            state.finish(&key);
                         }
                         nef::Step::ReReadAlert { key } => {
                             if let Some(inc) = incidents.get_mut(&key) {
@@ -55625,11 +55893,11 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         }
                         nef::Step::ReProbe { key, ids } => {
                             let Some(mut inc) = incidents.remove(&key) else {
-                                state.finish(&key);
+                                ne_finish(&mut state, &key, None, &mut late_claims, now_ms, &mut ended);
                                 continue;
                             };
                             let Some(ctx) = inc.ctx.clone() else {
-                                state.finish(&key);
+                                ne_finish(&mut state, &key, Some(inc), &mut late_claims, now_ms, &mut ended);
                                 continue;
                             };
                             let sweep = node_exporter_probe_hosts(&ctx, &ids, &cfg);
@@ -55680,7 +55948,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                 );
                                 escalate(&mut inc, &why);
                             }
-                            state.finish(&key);
+                            ne_finish(&mut state, &key, Some(inc), &mut late_claims, now_ms, &mut ended);
                         }
                     }
                 }
@@ -55699,10 +55967,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                 LogLevel::Info,
                                 format!("node exporter: {} closed — done", inc.alert_id),
                             );
-                            if let Some(i) = incidents.remove(&key) {
-                                ne_retire(i, &mut late_claims, now_ms);
-                            }
-                            state.finish(&key);
+                            ne_finish(&mut state, &key, incidents.remove(&key), &mut late_claims, now_ms, &mut ended);
                         }
                         Ok(_) => {
                             inc.reread_pending = false;
@@ -55728,10 +55993,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                     }
                                 );
                                 escalate(inc, &why);
-                                if let Some(i) = incidents.remove(&key) {
-                                ne_retire(i, &mut late_claims, now_ms);
-                            }
-                                state.finish(&key);
+                                ne_finish(&mut state, &key, incidents.remove(&key), &mut late_claims, now_ms, &mut ended);
                             }
                         }
                         Err(e) => {
@@ -55743,10 +56005,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                     inc.reread_failures
                                 );
                                 escalate(inc, &why);
-                                if let Some(i) = incidents.remove(&key) {
-                                ne_retire(i, &mut late_claims, now_ms);
-                            }
-                                state.finish(&key);
+                                ne_finish(&mut state, &key, incidents.remove(&key), &mut late_claims, now_ms, &mut ended);
                             } else {
                                 note(
                                     LogLevel::Warn,
@@ -55773,6 +56032,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         Ok(list) => {
                             let mut claimed = 0usize;
                             for listed in &list {
+                                // Earlier alerts' probes take time: every
+                                // timestamp below is taken fresh.
+                                let now_ms = monotonic_ms(started);
                                 if !nef::claims(listed, &cfg, &reaper_cfg, &unhealthy_cfg, &grafana_cfg) {
                                     continue;
                                 }
@@ -55796,7 +56058,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                         continue;
                                     }
                                 };
-                                if alert.acknowledged {
+                                if ne_leave_acknowledged(&alert) {
                                     note(
                                         LogLevel::Info,
                                         format!(
@@ -55823,11 +56085,30 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                         continue;
                                     }
                                 };
+                                // Only the listed environments: any other is
+                                // left completely alone (no acknowledge, no
+                                // count, no claim) and keeps ringing.
+                                if !nef::environment_allowed(&subject.env, &cfg.allowed_environments) {
+                                    note(
+                                        LogLevel::Warn,
+                                        format!(
+                                            "node exporter: {} — environment {:?} is not on \
+                                             node_exporter_fix.allowed_environments; left alone",
+                                            alert.id, subject.env
+                                        ),
+                                    );
+                                    seen.insert(alert.id.clone());
+                                    continue;
+                                }
                                 let key = nef::incident_key(&subject);
                                 let path = nef::path_for(&subject.app, &cfg);
                                 // The key is claimed in the shared in-flight set
-                                // before anything is counted, so a manual run on
-                                // the same application blocks this one.
+                                // before anything is counted. A manual Fix
+                                // Missing Agent Info run claims the same key
+                                // for a whole application group, and
+                                // `instance:<id>` for every host it touches
+                                // (`claim_manual_hosts`), so either blocks the
+                                // other.
                                 let key_claim = if state.is_running(&key) {
                                     None
                                 } else {
@@ -55926,14 +56207,14 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                     || !nef::is_safe_token(subject.env.trim())
                                 {
                                     escalate(&mut inc, "the application or environment is not a plain word; refusing");
-                                    state.finish(&key);
+                                    ne_finish(&mut state, &key, Some(inc), &mut late_claims, now_ms, &mut ended);
                                     continue;
                                 }
                                 let ctx = match node_exporter_context(&mode, &app_config, &subject) {
                                     Ok(c) => c,
                                     Err(why) => {
                                         escalate(&mut inc, &why);
-                                        state.finish(&key);
+                                        ne_finish(&mut state, &key, Some(inc), &mut late_claims, now_ms, &mut ended);
                                         continue;
                                     }
                                 };
@@ -55948,13 +56229,13 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                                 subject.app, subject.env
                                             ),
                                         );
-                                        state.finish(&key);
+                                        ne_finish(&mut state, &key, Some(inc), &mut late_claims, now_ms, &mut ended);
                                         continue;
                                     }
                                     Ok(v) => v,
                                     Err(why) => {
                                         escalate(&mut inc, &format!("could not list the instances: {why}"));
-                                        state.finish(&key);
+                                        ne_finish(&mut state, &key, Some(inc), &mut late_claims, now_ms, &mut ended);
                                         continue;
                                     }
                                 };
@@ -55982,14 +56263,14 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                                 held.join(", ")
                                             );
                                             escalate(&mut inc, &why);
-                                            state.finish(&key);
+                                            ne_finish(&mut state, &key, Some(inc), &mut late_claims, now_ms, &mut ended);
                                             continue;
                                         }
                                         let groups = match node_exporter_refresh_groups(&ctx, &free) {
                                             Ok(g) => g,
                                             Err(why) => {
                                                 escalate(&mut inc, &why);
-                                                state.finish(&key);
+                                                ne_finish(&mut state, &key, Some(inc), &mut late_claims, now_ms, &mut ended);
                                                 continue;
                                             }
                                         };
@@ -56027,6 +56308,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                                 }
                                             }
                                         }
+                                        let now_ms = monotonic_ms(started);
                                         state.refresh_started(&key, &groups, now_ms);
                                         if let Some(why) = failed {
                                             // Never retried: the failed start is
@@ -56035,13 +56317,16 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                             if state.take_escalation(&key) {
                                                 escalate(&mut inc, &why);
                                             }
-                                            state.finish(&key);
+                                            ne_finish(&mut state, &key, Some(inc), &mut late_claims, now_ms, &mut ended);
                                             continue;
                                         }
                                         incidents.insert(key.clone(), inc);
                                     }
                                     nef::PathKind::Playbook => {
                                         let sweep = node_exporter_probe_hosts(&ctx, &free, &cfg);
+                                        // The sweep can take minutes: the settle
+                                        // and batch clocks start now, not before.
+                                        let now_ms = monotonic_ms(started);
                                         for (id, why) in &sweep.unhealthy {
                                             note(
                                                 LogLevel::Warn,
@@ -56069,7 +56354,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                         if sweep.healthy.is_empty() && unhealthy.is_empty() {
                                             // Nothing reachable: the escalation
                                             // above is all there is to do.
-                                            state.finish(&key);
+                                            ne_finish(&mut state, &key, Some(inc), &mut late_claims, now_ms, &mut ended);
                                             continue;
                                         }
                                         if unhealthy.is_empty() {
@@ -56113,6 +56398,43 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         ),
                     }
                 }
+
+                // 5. Incidents that ended this poll: their tabs, and their
+                //    duplicates (acknowledged by us, so they must not be left
+                //    open and silent).
+                for e in ended.drain(..) {
+                    send(NodeExporterEvent::CloseIncidentTabs { key: e.key.clone() });
+                    if !e.duplicates.is_empty() {
+                        dup_checks.push(NeDupCheck { owner: e.key, ids: e.duplicates, attempts: 0 });
+                    }
+                }
+                for check in dup_checks.iter_mut() {
+                    check.attempts += 1;
+                    let reads: Vec<(String, std::result::Result<bool, String>)> = check
+                        .ids
+                        .iter()
+                        .map(|id| {
+                            let r = alerts::fetch_alert(&auth, id)
+                                .map(|a| !reaper::alert_is_closed(&a.status))
+                                .map_err(|e| e.to_string());
+                            (id.clone(), r)
+                        })
+                        .collect();
+                    let d = ne_duplicate_decisions(&reads, check.attempts, NE_DUP_MAX_READS);
+                    for id in &d.escalate {
+                        note(
+                            LogLevel::Error,
+                            format!(
+                                "node exporter: duplicate {id} of the ended {} incident is still \
+                                 open (or unreadable) — escalating it",
+                                check.owner
+                            ),
+                        );
+                        escalate_id(id);
+                    }
+                    check.ids = d.retry;
+                }
+                dup_checks.retain(|c| !c.ids.is_empty());
 
                 // Sleep, but wake for a deploy reply. A closed channel (the
                 // app is going away) must not turn this into a busy loop.
@@ -84482,6 +84804,9 @@ fed_expire = 4000000000
             assert!(!armed, "a blank title names nothing");
 
             cfg.title_contains = vec!["Cassandra-Missing-Node-Exporter-Info".to_string()];
+            let (armed, lines) = node_exporter_gate_report(&live, &cfg, "me", true, Some("acct"));
+            assert!(!armed && lines[0].1.contains("allowed_environments is empty"), "{lines:?}");
+            cfg.allowed_environments = vec!["DEV1".to_string()];
             let (armed, lines) = node_exporter_gate_report(&live, &cfg, "me", false, Some("acct"));
             assert!(!armed && lines[0].1.contains("no JSM credentials"));
             let (armed, lines) = node_exporter_gate_report(&live, &cfg, "me", true, None);
@@ -84617,9 +84942,13 @@ fed_expire = 4000000000
             let body = ne_poll_src();
             assert!(body.contains("ne_route_reply(&mut late_claims"));
             assert!(body.contains("late_claims.expire("));
-            assert!(!body.contains("incidents.remove(&key);"), "every end goes through ne_retire");
+            assert!(!body.contains("incidents.remove(&key);"), "every end goes through ne_finish");
             let backstop = body.find("no answer from the deploy driver").expect("the backstop");
-            assert!(body[backstop..backstop + 800].contains("ne_retire("));
+            // ne_finish ends the state and calls ne_retire (late claims)
+            assert!(body[backstop..backstop + 800].contains("ne_finish("));
+            let whole2 = include_str!("ec2_manager_gui.rs");
+            let fin = method_body(&whole2[..whole2.find("    mod tests {").unwrap()], "fn ne_finish(");
+            assert!(fin.contains("ne_retire("));
         }
 
         // ---- node-exporter batch driver (Task 7) ----
@@ -85046,6 +85375,167 @@ fed_expire = 4000000000
             assert!(arm < teardown);
             let update = method_body(src, "fn update(");
             assert!(update.contains("self.poll_node_exporter_batches(ctx);"));
+        }
+
+
+        // ---- node-exporter final-review fix wave ----
+
+        #[test]
+        fn ne_open_duplicates_are_escalated_when_their_incident_ends() {
+            let r = |id: &str, v: std::result::Result<bool, &str>| (id.to_string(), v.map_err(str::to_string));
+            // owner closed (not a duplicate), duplicate still open -> escalate it
+            let d = ne_duplicate_decisions(&[r("b", Ok(true))], 1, 5);
+            assert_eq!(d.escalate, vec!["b".to_string()]);
+            assert!(d.retry.is_empty());
+            // all closed -> nothing
+            let d = ne_duplicate_decisions(&[r("b", Ok(false)), r("c", Ok(false))], 1, 5);
+            assert!(d.escalate.is_empty() && d.retry.is_empty());
+            // unreadable: retried, then escalated at the bound, never assumed closed
+            let d = ne_duplicate_decisions(&[r("b", Err("boom")), r("c", Ok(true))], 1, 5);
+            assert_eq!(d.retry, vec!["b".to_string()]);
+            assert_eq!(d.escalate, vec!["c".to_string()]);
+            let d = ne_duplicate_decisions(&[r("b", Err("boom"))], 5, 5);
+            assert_eq!(d.escalate, vec!["b".to_string()]);
+            assert!(d.retry.is_empty());
+        }
+
+        #[test]
+        fn an_incident_end_hands_over_its_duplicates() {
+            use ec2_manager::node_exporter_fix::{self as nef, Begin, PathKind};
+            let mut state = nef::NodeExporterState::new(nef::Timing::from_feature(
+                &ec2_manager::features::NodeExporterFixFeature::default(),
+            ));
+            let key = "DEV1|cassandra";
+            assert_eq!(state.begin("a", key, PathKind::Playbook, 0), Begin::Started);
+            assert_eq!(state.begin("b", key, PathKind::Playbook, 1), Begin::Duplicate);
+            assert_eq!(state.begin("b", key, PathKind::Playbook, 2), Begin::Duplicate);
+            let ended = ne_end_state(&mut state, key);
+            assert_eq!(ended.key, key);
+            assert_eq!(ended.duplicates, vec!["b".to_string()], "deduplicated");
+            assert!(!state.is_running(key), "the incident is finished");
+            // every terminal point in the poll goes through the end path
+            let body = ne_poll_src();
+            assert!(!body.contains("state.finish("), "no terminal point bypasses ne_finish");
+            assert!(body.contains("ne_duplicate_decisions("));
+            assert!(body.contains("NodeExporterEvent::CloseIncidentTabs"));
+        }
+
+        #[test]
+        fn a_manual_run_and_the_watcher_exclude_each_other_per_host() {
+            let set: ReaperInFlight = Arc::new(Mutex::new(HashSet::new()));
+            // the watcher holds i-1
+            let watcher = claim_in_flight(&set, "instance:i-1").expect("watcher claims");
+            let err = claim_manual_hosts(&set, &["i-2".to_string(), "i-1".to_string()], &[])
+                .err()
+                .expect("refused");
+            assert!(err.contains("i-1"), "{err}");
+            // all or nothing: i-2 was not left claimed
+            assert!(claim_in_flight(&set, "instance:i-2").is_some());
+            drop(watcher);
+            // free now: the manual run claims, and the watcher is blocked
+            let guards = claim_manual_hosts(
+                &set,
+                &["i-1".to_string()],
+                &["DEV1|cassandra".to_string()],
+            )
+            .expect("claims");
+            assert!(claim_in_flight(&set, "instance:i-1").is_none());
+            assert!(claim_in_flight(&set, "node_exporter:DEV1|cassandra").is_none());
+            drop(guards);
+            assert!(claim_in_flight(&set, "instance:i-1").is_some(), "released with the run");
+            // a held application key refuses a group run
+            let held = claim_in_flight(&set, "node_exporter:DEV1|kafka").unwrap();
+            let err = claim_manual_hosts(&set, &[], &["DEV1|kafka".to_string()]).err().unwrap();
+            assert!(err.contains("kafka"), "{err}");
+            drop(held);
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            assert!(method_body(src, "fn start_agent_rem_run(").contains("claim_manual_hosts("));
+            assert!(method_body(src, "fn start_agent_rem_node_run(").contains("claim_manual_hosts("));
+            assert!(!src.contains("a manual run on\n"), "the old false comment is gone");
+        }
+
+        #[test]
+        fn an_alert_acked_by_status_alone_is_left_alone() {
+            let a = ec2_manager::alerts::Alert {
+                status: "acked".to_string(),
+                acknowledged: false,
+                ..Default::default()
+            };
+            assert!(ne_leave_acknowledged(&a));
+            assert!(!ne_leave_acknowledged(&ec2_manager::alerts::Alert {
+                status: "open".to_string(),
+                ..Default::default()
+            }));
+            let body = ne_poll_src();
+            assert!(body.contains("if ne_leave_acknowledged(&alert) {"));
+            assert!(!body.contains("if alert.acknowledged {"));
+        }
+
+        #[test]
+        fn an_unlisted_environment_is_left_completely_alone() {
+            let body = ne_poll_src();
+            let parse = body.find("nef::parse_subject(").unwrap();
+            let check = body.find("nef::environment_allowed(").expect("the environment check");
+            let claim = body.find("format!(\"node_exporter:{key}\")").unwrap();
+            let begin = body.find("state.begin(").unwrap();
+            assert!(parse < check && check < claim && claim < begin);
+            let arm = &body[check..claim];
+            assert!(!arm.contains("acknowledge_alert") && !arm.contains("escalate("), "{arm}");
+            assert!(arm.contains("LogLevel::Warn") && arm.contains("continue;"));
+        }
+
+        #[test]
+        fn the_gate_says_plainly_when_no_environment_is_listed() {
+            use ec2_manager::features::NodeExporterFixFeature;
+            let cfg = NodeExporterFixFeature {
+                enabled: true,
+                allowed_users: vec!["me".to_string()],
+                title_contains: vec!["Cassandra-Missing-Node-Exporter-Info".to_string()],
+                ..Default::default()
+            };
+            let (armed, lines) = node_exporter_gate_report(&Mode::Live, &cfg, "me", true, Some("x"));
+            assert!(!armed);
+            assert!(lines[0].1.contains("allowed_environments is empty: no alert will be handled"), "{lines:?}");
+            let cfg = NodeExporterFixFeature { allowed_environments: vec!["DEV1".to_string()], ..cfg };
+            let (armed, lines) = node_exporter_gate_report(&Mode::Live, &cfg, "me", true, Some("x"));
+            assert!(armed);
+            assert!(lines.iter().any(|(_, l)| l.contains("DEV1")), "{lines:?}");
+        }
+
+        #[test]
+        fn incident_tabs_close_only_once_no_batch_uses_them() {
+            let closing: HashSet<u64> = [3, 4, 5].into_iter().collect();
+            let busy: HashSet<u64> = [4, 9].into_iter().collect();
+            assert_eq!(ne_tabs_ready_to_close(&closing, &busy), vec![3, 5]);
+            assert!(ne_tabs_ready_to_close(&closing, &closing).is_empty());
+            assert!(ne_tabs_ready_to_close(&HashSet::new(), &busy).is_empty());
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let drain = method_body(src, "fn poll_node_exporter_events(");
+            assert!(drain.contains("NodeExporterEvent::CloseIncidentTabs { key }"));
+            let close = method_body(src, "fn close_node_exporter_incident_tabs(");
+            assert!(close.contains("ne_tabs_ready_to_close("));
+            assert!(close.contains("self.close_connection_tab("));
+            assert!(close.contains("self.node_exporter_dead_tabs.remove("));
+        }
+
+        #[test]
+        fn a_queued_reply_is_routed_before_the_backstop_judges_the_batch_lost() {
+            let cap = 1_000;
+            let mut late: NeLateClaims<()> = NeLateClaims::default();
+            let mut awaiting = Some((3u64, 0u64));
+            // the pause outlasted the cap; the clean reply is already queued
+            assert!(ne_batch_lost(awaiting, cap + 5, cap), "without the reply it would be lost");
+            if ne_route_reply(&mut late, awaiting, 3) == NeReplyRoute::Accept {
+                awaiting = None;
+            }
+            assert!(!ne_batch_lost(awaiting, cap + 5, cap), "answered: advances, never escalates");
+            assert!(!ne_batch_lost(Some((3, 0)), cap - 1, cap));
+            let body = ne_poll_src();
+            let drain = body.find("for reply in replies.drain(..)").unwrap();
+            let lost = body.find("ne_batch_lost(").unwrap();
+            assert!(drain < lost, "replies are routed first");
         }
 
     }

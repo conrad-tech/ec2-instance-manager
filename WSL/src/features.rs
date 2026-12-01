@@ -1417,6 +1417,11 @@ pub struct NodeExporterFixFeature {
     pub title_contains: Vec<String>,
     /// Application names whose nodes get a refresh.
     pub refresh_applications: Vec<String>,
+    /// MMODAL_ENV values (trimmed, case-insensitive) the watcher may act on.
+    /// EMPTY = handle nothing (fail closed); a blank entry names nothing. An
+    /// alert from any other environment is left completely alone: not
+    /// acknowledged, not counted, not claimed.
+    pub allowed_environments: Vec<String>,
     pub batch_size: usize,
     pub settle_mins: u64,
     pub occurrence_window_mins: u64,
@@ -1436,6 +1441,7 @@ impl Default for NodeExporterFixFeature {
             allowed_users: Vec::new(),
             title_contains: Vec::new(),
             refresh_applications: Vec::new(),
+            allowed_environments: Vec::new(),
             batch_size: 5,
             settle_mins: 12,
             occurrence_window_mins: 1440,
@@ -3992,6 +3998,7 @@ mod node_exporter_fix_feature_tests {
         assert!(c.allowed_users.is_empty());
         assert_eq!(c.title_contains, vec!["Cassandra-Missing-Node-Exporter-Info"]);
         assert_eq!(c.refresh_applications, vec!["Grafana", "Prometheus", "UAA", "UserManager"]);
+        assert!(c.allowed_environments.is_empty(), "ships handling no environment");
         assert_eq!(c.batch_size, 5);
         assert_eq!(c.settle_mins, 12);
         assert_eq!(c.occurrence_window_mins, 1440);
@@ -4040,6 +4047,7 @@ mod node_exporter_fix_feature_tests {
         let c = &f.node_exporter_fix;
         assert!(!c.enabled);
         assert!(c.allowed_users.is_empty());
+        assert!(c.allowed_environments.is_empty(), "a missing list handles nothing");
         assert_eq!(c.batch_size, 5);
         assert!(!f.node_exporter_fix_enabled_for("bconrad"));
     }

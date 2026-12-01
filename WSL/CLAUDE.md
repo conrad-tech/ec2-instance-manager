@@ -2133,8 +2133,8 @@ counts as off call. Spec:
 `docs/superpowers/specs/2026-11-30-node-exporter-watcher-design.md`.
 
 - **Gate:** `node_exporter_fix.enabled` AND a named user in `allowed_users`
-  (`"*"` NOT honoured), a non-empty `title_contains`, Live mode, JSM
-  credentials and `MY_ID`. `node_exporter_gate_report` names each dark state
+  (`"*"` NOT honoured), a non-empty `title_contains`, a non-empty
+  `allowed_environments`, Live mode, JSM credentials and `MY_ID`. `node_exporter_gate_report` names each dark state
   to its own log source (**Node Exporter**, visible only to users listed by
   name); the shared `gates:` line does not name it. Ships closed.
 - **The alert cannot name the instance** (node exporter is what reports the
@@ -2156,9 +2156,22 @@ counts as off call. Spec:
     ringing for a person. **And it is not recorded**: only incident starts
     count, so the window re-arms by itself as starts age out.
   - The count is taken first and the acknowledge is the first action.
+- **`allowed_environments` scopes it** (MMODAL_ENV values, trimmed,
+  case-insensitive; a blank entry names nothing; **empty = no alert is
+  handled**, and the gate says so, shipped `[]`). It is checked right after
+  the subject is parsed and before anything is claimed, counted or
+  acknowledged (`node_exporter_fix::environment_allowed`): an alert from any
+  other environment is left completely alone, one Warn, and keeps ringing.
 - **A duplicate** (a new alert while that key's incident runs) is
   acknowledged and otherwise ignored; it is not counted and never refreshes a
-  deadline. Already-acknowledged alerts are left alone before counting.
+  deadline. **It is not orphaned:** every incident end (`ne_finish` — done,
+  closed, escalated, backstopped, refresh end) hands its duplicates on, and
+  each is re-read (`NE_DUP_MAX_READS`, 5 polls) and escalated if still open
+  or still unreadable (`ne_duplicate_decisions`; never assumed closed) —
+  otherwise a duplicate the fix itself caused would stay acknowledged, open
+  and silent after the owner closed. Already-acknowledged alerts (the flag
+  or status `acked`, `ne_leave_acknowledged`) are left alone before
+  counting.
 - **ASG apps never consult SSM.** No probe, no reachability check, no
   escalation for an offline agent: read each instance's
   `aws:autoscaling:groupName` (any unreadable -> refuse the run and
@@ -2215,7 +2228,23 @@ counts as off call. Spec:
   capped batch gets Ctrl+C + `unset` and its tab is marked dead. Manual
   Scripts runs never reuse a driver tab (`pick_reusable_tab`). The account's
   inventory must be loaded in the app, or every batch refuses (and the
-  incident escalates after its retry).
+  incident escalates after its retry). **When the incident ends** the poll
+  sends `CloseIncidentTabs { key }`; the main thread marks that key's tabs
+  dead at once and closes each (`close_connection_tab`) as soon as no
+  running batch uses it (`ne_tabs_ready_to_close`), so no logged-in shell
+  with the typed vault line is left open.
+- **Manual runs and the watcher exclude each other per host.** Fix Missing
+  Agent Info claims `instance:<id>` for every host it will touch (per-host
+  agent workers and the ansible run alike) and `node_exporter:<ENV|app>` for
+  each whole application group, all or nothing (`claim_manual_hosts`), and
+  refuses naming the host or group the watcher holds; the watcher's claims
+  likewise make it skip a host or key a manual run holds. Claims are released
+  when the worker / run ends. A group's hosts come from the loaded inventory.
+- **Replies before the backstop.** Queued deploy replies are routed before the
+  2h backstop judges a batch lost (`ne_batch_lost`), so a reply that waited
+  out a Manage Fixes pause advances the incident instead of escalating it.
+  Timestamps after the first probe sweep and the refresh starts are taken
+  fresh.
 - **The vault password**: Credential Manager generic credential
   `ec2_manager/ansible_<ENV>` (ENV upper-cased), password = the Ansible vault
   password; `ANSIBLE_VAULT_PASSWORD_<ENV>` overrides. Store it with
@@ -2249,11 +2278,21 @@ counts as off call. Spec:
   **Verify on first live use.**
 - **State is in memory**: occurrence history, duplicates and late claims are
   lost on restart.
-- **First live use:** arm ONE environment only; run Test Alert Match on a
-  real alert first; confirm the close endpoint on a real alert before relying
-  on it; watch the first batch's tab (unattended SSM login and `sudo` for the
-  person login on a real bastion are unverified, as are the describe filter
-  and the `InstanceRefreshInProgress` fallback).
+- **First live use:** list exactly ONE environment in
+  `allowed_environments`; run Test Alert Match on a real alert first; confirm
+  the close endpoint on a real alert before relying on it; watch the first
+  batch's tab (unattended SSM login and `sudo` for the person login on a real
+  bastion are unverified, as are the describe filter and the
+  `InstanceRefreshInProgress` fallback). Also know before arming:
+  - the account's **inventory must be loaded in the app** for playbook
+    batches — otherwise every batch is refused, retried once, and escalated;
+  - the driver runs on the **egui main thread**: its behaviour with the
+    window minimized or the session locked is **UNVERIFIED**;
+  - an **app restart mid-incident** leaves an acknowledged alert, which the
+    restarted app then skips as already acknowledged (a person must finish it);
+  - after a backstop, the `node_exporter:<key>` and host claims can stay held
+    for up to **6h**;
+  - the vault password is **trimmed** (leading/trailing whitespace dropped).
 
 ### Custom alerts: Add/Update alert (Alerts window)
 

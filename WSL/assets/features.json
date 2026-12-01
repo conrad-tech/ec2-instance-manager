@@ -245,7 +245,7 @@
     "poll_secs": 30,
     "fetch_count": 10
   },
-  "_node_exporter_fix_comment": "Node-exporter watcher on the JSM alert feed, for Cassandra-Missing-Node-Exporter-Info alerts: acknowledges, fixes node_exporter on the node, refreshes dependent applications, escalates if still open. BOTH keys are required: set enabled to true AND name the OS username in allowed_users; '*' is deliberately NOT honoured, because this acknowledges a live page and changes live nodes. title_contains: case-insensitive substrings of the alert title (a blank entry matches nothing). refresh_applications: applications whose nodes get a refresh. batch_size (5), settle_mins (12), occurrence_window_mins (1440), max_occurrences (2), refresh_max_occurrences (1), refresh_ceiling_mins (45), metrics_fresh_mins (10) and node_exporter_version tune the fix; poll_secs (30) and fetch_count (10) pace the feed. Shipped closed.",
+  "_node_exporter_fix_comment": "Node-exporter watcher on the JSM alert feed, for Cassandra-Missing-Node-Exporter-Info alerts. ON CALL ONLY. It acknowledges, probes every running host tagged with the alert's ApplicationName and MMODAL_ENV over SSM, re-runs deploy_node_exporter.yaml on the unhealthy ones (batch_size at a time, via the environment's SAVED PRIMARY bastion, with the account's inventory LOADED in the app, and the Ansible vault password from Windows Credential Manager target ec2_manager/ansible_<ENV> or ANSIBLE_VAULT_PASSWORD_<ENV>), re-probes, closes the alert when healthy (the close endpoint is UNVERIFIED against the tenant) and escalates (assigns to MY_ID) otherwise. Applications in refresh_applications are in ASGs and get an instance refresh INSTEAD of the probe and playbook. allowed_environments lists the MMODAL_ENV values it may act on (case-insensitive, trimmed; a blank entry names nothing); EMPTY means no alert is handled at all, and an alert from any other environment is left completely alone. BOTH keys are required: set enabled to true AND name the OS username in allowed_users; '*' is deliberately NOT honoured, because this acknowledges a live page and changes live nodes. title_contains: case-insensitive substrings of the alert title (a blank entry matches nothing). refresh_applications: applications whose nodes get a refresh. batch_size (5), settle_mins (12), occurrence_window_mins (1440), max_occurrences (2), refresh_max_occurrences (1), refresh_ceiling_mins (45), metrics_fresh_mins (10) and node_exporter_version tune the fix; poll_secs (30) and fetch_count (10) pace the feed. Shipped closed.",
   "node_exporter_fix": {
     "enabled": false,
     "allowed_users": [],
@@ -258,6 +258,7 @@
       "UAA",
       "UserManager"
     ],
+    "allowed_environments": [],
     "batch_size": 5,
     "settle_mins": 12,
     "occurrence_window_mins": 1440,

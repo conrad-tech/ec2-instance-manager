@@ -516,6 +516,17 @@ impl NodeExporterState {
 // Helpers for the GUI poll thread (pure: JSON in, decisions out)
 // ---------------------------------------------------------------------------
 
+/// Is `env` one of `allowed` (trimmed, case-insensitive)? An empty list
+/// allows nothing (fail closed) and a blank entry names nothing.
+pub fn environment_allowed(env: &str, allowed: &[String]) -> bool {
+    let e = env.trim();
+    !e.is_empty()
+        && allowed
+            .iter()
+            .map(|a| a.trim())
+            .any(|a| !a.is_empty() && a.eq_ignore_ascii_case(e))
+}
+
 /// A value that may reach a shell or an `aws` argument: whitelisted, never
 /// escaped. Letters, digits, `.`, `-`, `_`; 1-64 characters.
 pub fn is_safe_token(v: &str) -> bool {
@@ -1086,6 +1097,20 @@ mod tests {
     }
 
     // ---- GUI-thread helpers: tokens, regions, the instance listing, refresh status ----
+
+    #[test]
+    fn environment_allowed_is_case_insensitive_and_fails_closed() {
+        let list = vec![" dev1 ".to_string(), "".to_string(), "  ".to_string()];
+        assert!(environment_allowed("DEV1", &list));
+        assert!(environment_allowed(" Dev1", &list));
+        assert!(!environment_allowed("DEV2", &list));
+        // a blank entry names nothing, and a blank environment matches nothing
+        assert!(!environment_allowed("", &list));
+        assert!(!environment_allowed("  ", &list));
+        // empty list: nothing at all
+        assert!(!environment_allowed("DEV1", &[]));
+        assert!(!environment_allowed("DEV1", &["".to_string()]));
+    }
 
     #[test]
     fn a_shell_token_is_a_plain_word() {
