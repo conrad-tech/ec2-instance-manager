@@ -170,6 +170,35 @@ pub fn opsgenie_api_key() -> Option<String> {
     some_unless_blank(v)
 }
 
+/// Whitelist for an environment name used in a credential target or an
+/// environment-variable name: `[A-Za-z0-9_-]`, non-empty. Anything else
+/// could escape the variable name or the target, so it gets no answer.
+fn valid_env_name(env: &str) -> bool {
+    !env.is_empty()
+        && env
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// Credential Manager target holding an environment's Ansible vault
+/// password: `ec2_manager/ansible_<ENV>`, ENV upper-cased. `None` for an
+/// environment name outside `[A-Za-z0-9_-]`.
+pub fn ansible_credential_target(env: &str) -> Option<String> {
+    valid_env_name(env).then(|| format!("ec2_manager/ansible_{}", env.to_ascii_uppercase()))
+}
+
+/// The Ansible vault password for an environment. `ANSIBLE_VAULT_PASSWORD_<ENV>`
+/// (ENV upper-cased) wins over the Credential Manager entry, whose password
+/// field carries the value. Blank counts as absent. The value is never
+/// logged or formatted anywhere by this function.
+pub fn ansible_vault_password(env: &str) -> Option<String> {
+    let target = ansible_credential_target(env)?;
+    let var = format!("ANSIBLE_VAULT_PASSWORD_{}", env.to_ascii_uppercase());
+    let from_env = std::env::var(&var).ok();
+    let from_cred = crate::wincred::read_generic(&target).map(|(_user, secret)| secret);
+    some_unless_blank(first_non_blank([from_env.as_deref(), from_cred.as_deref()]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,5 +379,36 @@ mod tests {
         assert_eq!(SCHEDULE_ID_ENV, "SCHEDULE_ID");
         assert_eq!(ATLASSIAN_ACCOUNT_ID_ENV, "MY_ID");
         assert_eq!(OPSGENIE_API_KEY_ENV, "OPSGENIE_API_KEY");
+    }
+
+    // -- ansible vault password ---------------------------------------------
+
+    #[test]
+    fn target_is_upper_cased() {
+        assert_eq!(
+            ansible_credential_target("dev1").as_deref(),
+            Some("ec2_manager/ansible_DEV1")
+        );
+    }
+
+    #[test]
+    fn an_env_name_with_shell_characters_has_no_target() {
+        for bad in ["", "dev1; rm -rf /", "a b", "dev$1", "x`y`", "a/b", "d\u{e9}v"] {
+            assert_eq!(ansible_credential_target(bad), None, "{bad:?}");
+            assert_eq!(ansible_vault_password(bad), None, "{bad:?}");
+        }
+    }
+
+    // ONE test: set_var is process-wide.
+    #[test]
+    fn the_environment_variable_overrides_the_store() {
+        let var = "ANSIBLE_VAULT_PASSWORD_ZZTESTENV4";
+        std::env::set_var(var, "from-env");
+        let got = ansible_vault_password("zztestenv4");
+        std::env::set_var(var, "");
+        let blank = ansible_vault_password("zztestenv4");
+        std::env::remove_var(var);
+        assert_eq!(got.as_deref(), Some("from-env"));
+        assert_eq!(blank, None);
     }
 }

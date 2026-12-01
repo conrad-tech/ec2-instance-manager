@@ -767,6 +767,19 @@ pub fn add_note(auth: &AlertsAuth, alert_id: &str, note: &str) -> Result<()> {
     Ok(())
 }
 
+/// Close an alert (`POST .../alerts/{id}/close`).
+///
+/// The endpoint is ASSUMED from the Opsgenie-compatible API and must be
+/// verified against the live tenant on first real use. A non-2xx surfaces
+/// as an error via `curl_request`'s `--fail-with-body`.
+pub fn close_alert(auth: &AlertsAuth, alert_id: &str) -> Result<()> {
+    require_complete(auth)?;
+    validate_alert_id(alert_id)?;
+    let url = format!("{}/alerts/{alert_id}/close", ops_base(auth));
+    curl_request(auth, &url, &[], Some("{}"))?;
+    Ok(())
+}
+
 /// One note on an alert.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AlertNote {
@@ -1298,5 +1311,17 @@ mod window_tests {
         let e = parse_notes(r#"{"oops":1}"#).unwrap_err().to_string();
         assert!(e.contains("oops"), "{e}");
         assert!(parse_notes("not json").is_err());
+    }
+
+    #[test]
+    fn close_alert_refuses_a_bad_id() {
+        let auth = AlertsAuth {
+            email: "a@b.c".into(),
+            token: "tok".into(),
+            cloud_id: "cid".into(),
+        };
+        for bad in ["", "a/b", "a b", "../x", "a?b"] {
+            assert!(close_alert(&auth, bad).is_err(), "{bad:?}");
+        }
     }
 }
