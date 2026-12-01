@@ -22998,7 +22998,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     NodeExporterEvent::Note { level, message } => {
                         self.log_node_exporter(level, message)
                     }
-                    NodeExporterEvent::DeployBatch { key, alert_id, ids, subject, app, env, attempt } => {
+                    NodeExporterEvent::DeployBatch { key, alert_id, ids, subject, app, env, attempt, generation } => {
                         self.log_node_exporter(
                             LogLevel::Error,
                             format!(
@@ -23007,7 +23007,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                 subject.region
                             ),
                         );
-                        let _ = reply_tx.send(NodeExporterReply::BatchDone { key, clean: false });
+                        let _ = reply_tx.send(NodeExporterReply::BatchDone { key, generation, clean: false });
                     }
                     NodeExporterEvent::Escalated { alert_id, detail, ok } => {
                         if ok {
@@ -54225,6 +54225,11 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             env: String,
             /// 1 for a batch's first run, 2 for its one retry.
             attempt: u32,
+            /// Unique per dispatch (monotonic, owned by the poll thread).
+            /// The reply must echo it: a reply is matched on it, never on
+            /// the key alone, so a late answer from an ended incident's run
+            /// cannot be taken for a newer incident's batch.
+            generation: u64,
         },
         Escalated { alert_id: String, detail: String, ok: bool },
     }
@@ -54233,7 +54238,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
     enum NodeExporterReply {
         /// The batch for `key` ended; `clean` = rc 0 and a recap with no
         /// failed or unreachable host. A stuck or refused run is `false`.
-        BatchDone { key: String, clean: bool },
+        BatchDone { key: String, generation: u64, clean: bool },
     }
 
     struct NodeExporterRuntime {
@@ -54260,6 +54265,93 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
     /// treated as lost: the incident escalates and nothing more is deployed
     /// (never re-sent, which could put two runs on the same hosts).
     const NODE_EXPORTER_BATCH_REPLY_CAP: Duration = Duration::from_secs(2 * 60 * 60);
+    /// Host claims of an incident that ended with a batch still outstanding
+    /// are held until that batch's reply arrives, or this long at most, so a
+    /// fresh incident cannot deploy to hosts an orphaned run may still be on
+    /// and a lost reply cannot pin them for ever.
+    const NODE_EXPORTER_LATE_CLAIM_CAP: Duration = Duration::from_secs(6 * 60 * 60);
+
+    /// What a `BatchDone` reply is, given the incident's outstanding batch.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum NeReplyRoute {
+        /// It answers the batch the incident is waiting on.
+        Accept,
+        /// It answers a batch of an incident that already ended; its held
+        /// host claims were just released. Its result is ignored.
+        LateReleased,
+        /// Anything else (an older generation, nothing outstanding): ignored.
+        Stale,
+    }
+
+    /// Host claims held past the end of their incident, keyed by the
+    /// generation of the batch still outstanding when it ended. Generic over
+    /// the guard so it unit-tests without the shared set.
+    struct NeLateClaims<G> {
+        held: HashMap<u64, (u64, Vec<G>)>,
+    }
+
+    impl<G> Default for NeLateClaims<G> {
+        fn default() -> Self {
+            Self { held: HashMap::new() }
+        }
+    }
+
+    impl<G> NeLateClaims<G> {
+        fn hold(&mut self, generation: u64, now_ms: u64, claims: Vec<G>) {
+            self.held.insert(generation, (now_ms, claims));
+        }
+        /// Releases (drops) the claims held for `generation`; false if none.
+        fn release(&mut self, generation: u64) -> bool {
+            self.held.remove(&generation).is_some()
+        }
+        /// Releases everything held `cap_ms` or longer; returns those generations.
+        fn expire(&mut self, now_ms: u64, cap_ms: u64) -> Vec<u64> {
+            let mut gone: Vec<u64> = self
+                .held
+                .iter()
+                .filter(|(_, (since, _))| now_ms.saturating_sub(*since) >= cap_ms)
+                .map(|(g, _)| *g)
+                .collect();
+            gone.sort_unstable();
+            for g in &gone {
+                self.held.remove(g);
+            }
+            gone
+        }
+        fn is_empty(&self) -> bool {
+            self.held.is_empty()
+        }
+    }
+
+    /// Route one reply: a held late generation first (release its claims),
+    /// then the incident's own outstanding generation, else stale.
+    fn ne_route_reply<G>(
+        late: &mut NeLateClaims<G>,
+        awaiting: Option<(u64, u64)>,
+        generation: u64,
+    ) -> NeReplyRoute {
+        if late.release(generation) {
+            NeReplyRoute::LateReleased
+        } else if awaiting.is_some_and(|(g, _)| g == generation) {
+            NeReplyRoute::Accept
+        } else {
+            NeReplyRoute::Stale
+        }
+    }
+
+    /// Ends an incident's bookkeeping. With a batch still outstanding its host
+    /// claims move to `late` instead of being released; returns that
+    /// generation.
+    fn ne_retire(
+        mut inc: NeIncident,
+        late: &mut NeLateClaims<InFlightGuard>,
+        now_ms: u64,
+    ) -> Option<u64> {
+        let (generation, _) = inc.awaiting_batch?;
+        late.hold(generation, now_ms, std::mem::take(&mut inc._claims));
+        Some(generation)
+    }
+
     /// A settle-end re-read that keeps failing escalates as "still open
     /// (unconfirmed)" after this many polls, rather than never paging.
     const NODE_EXPORTER_MAX_REREAD_FAILURES: u32 = 5;
@@ -54532,8 +54624,8 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         /// Refresh path: `(group, refresh id)`; `None` = one already running.
         refreshes: Vec<(String, Option<String>)>,
         refresh_done: bool,
-        /// Playbook path: when the batch now out was sent.
-        awaiting_batch: Option<u64>,
+        /// Playbook path: the batch now out, as `(generation, sent at)`.
+        awaiting_batch: Option<(u64, u64)>,
         /// Playbook path: anything was deployed (decides what an open alert at
         /// the settle end means).
         deployed: bool,
@@ -54589,6 +54681,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             let mut reasons: HashMap<String, String> = HashMap::new();
             let mut incidents: HashMap<String, NeIncident> = HashMap::new();
             let mut replies: Vec<NodeExporterReply> = Vec::new();
+            let mut late_claims: NeLateClaims<InFlightGuard> = NeLateClaims::default();
+            let late_cap_ms = NODE_EXPORTER_LATE_CLAIM_CAP.as_millis() as u64;
+            let mut next_generation: u64 = 0;
 
             let send = |ev: NodeExporterEvent| {
                 let _ = tx.send(ev);
@@ -54638,10 +54733,13 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                             inc: &mut NeIncident,
                             key: &str,
                             attempt: u32,
-                            now_ms: u64| {
+                            now_ms: u64,
+                            next_generation: &mut u64| {
                 let Some(ids) = state.next_batch(key) else { return };
+                *next_generation += 1;
+                let generation = *next_generation;
                 inc.deployed = true;
-                inc.awaiting_batch = Some(now_ms);
+                inc.awaiting_batch = Some((generation, now_ms));
                 note(
                     LogLevel::Warn,
                     format!(
@@ -54658,6 +54756,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     app: inc.subject.app.trim().to_string(),
                     env: inc.subject.env.trim().to_string(),
                     attempt,
+                    generation,
                 });
             };
 
@@ -54670,7 +54769,8 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 let lost: Vec<String> = incidents
                     .iter()
                     .filter(|(_, i)| {
-                        i.awaiting_batch.is_some_and(|t| now_ms.saturating_sub(t) >= reply_cap_ms)
+                        i.awaiting_batch
+                            .is_some_and(|(_, t)| now_ms.saturating_sub(t) >= reply_cap_ms)
                     })
                     .map(|(k, _)| k.clone())
                     .collect();
@@ -54683,33 +54783,72 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         );
                         escalate(&mut inc, &why);
                         state.finish(&key);
+                        // The run may still be going: its hosts stay claimed
+                        // until its reply, or the 6h cap.
+                        if let Some(g) = ne_retire(inc, &mut late_claims, now_ms) {
+                            note(
+                                LogLevel::Warn,
+                                format!(
+                                    "node exporter: {key} — batch g{g} still outstanding; its hosts \
+                                     stay claimed until its reply or {} hour(s)",
+                                    late_cap_ms / 3_600_000
+                                ),
+                            );
+                        }
                     }
                 }
+                for g in late_claims.expire(now_ms, late_cap_ms) {
+                    note(
+                        LogLevel::Warn,
+                        format!(
+                            "node exporter: no reply for batch g{g} after {} hour(s); its hosts \
+                             are released",
+                            late_cap_ms / 3_600_000
+                        ),
+                    );
+                }
                 for reply in replies.drain(..) {
-                    let NodeExporterReply::BatchDone { key, clean } = reply;
-                    let Some(inc) = incidents.get_mut(&key) else {
-                        note(LogLevel::Warn, format!("node exporter: batch reply for {key}, which is not running — ignored"));
-                        continue;
-                    };
-                    if inc.awaiting_batch.take().is_none() {
-                        note(LogLevel::Warn, format!("node exporter: {} — unexpected batch reply, ignored", inc.alert_id));
-                        continue;
+                    let NodeExporterReply::BatchDone { key, generation, clean } = reply;
+                    let awaiting = incidents.get(&key).and_then(|i| i.awaiting_batch);
+                    match ne_route_reply(&mut late_claims, awaiting, generation) {
+                        NeReplyRoute::Accept => {}
+                        NeReplyRoute::LateReleased => {
+                            note(
+                                LogLevel::Info,
+                                format!(
+                                    "node exporter: {key} — late reply for batch g{generation} of an \
+                                     incident that already ended; result ignored, its hosts released"
+                                ),
+                            );
+                            continue;
+                        }
+                        NeReplyRoute::Stale => {
+                            note(
+                                LogLevel::Info,
+                                format!("node exporter: {key} — stale reply for batch g{generation}; ignored"),
+                            );
+                            continue;
+                        }
                     }
+                    let Some(inc) = incidents.get_mut(&key) else { continue };
+                    inc.awaiting_batch = None;
                     let next = state.batch_done(&key, clean, now_ms);
                     if state.take_escalation(&key) {
                         escalate(inc, "the playbook failed twice on the same batch; the remaining batches are stopped");
-                        incidents.remove(&key);
+                        if let Some(i) = incidents.remove(&key) {
+                                ne_retire(i, &mut late_claims, now_ms);
+                            }
                         state.finish(&key);
                         continue;
                     }
                     match next {
                         nef::BatchNext::Retry => {
                             note(LogLevel::Warn, format!("node exporter: {} — batch failed; retrying it once", inc.alert_id));
-                            dispatch(&mut state, inc, &key, 2, now_ms);
+                            dispatch(&mut state, inc, &key, 2, now_ms, &mut next_generation);
                         }
                         nef::BatchNext::Next => {
                             note(LogLevel::Info, format!("node exporter: {} — batch passed; next batch", inc.alert_id));
-                            dispatch(&mut state, inc, &key, 1, now_ms);
+                            dispatch(&mut state, inc, &key, 1, now_ms, &mut next_generation);
                         }
                         nef::BatchNext::Verify => note(
                             LogLevel::Info,
@@ -54760,7 +54899,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                             if state.take_escalation(&key) {
                                 escalate(inc, &why);
                             }
-                            incidents.remove(&key);
+                            if let Some(i) = incidents.remove(&key) {
+                                ne_retire(i, &mut late_claims, now_ms);
+                            }
                             state.finish(&key);
                         }
                     }
@@ -54861,7 +55002,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                 LogLevel::Info,
                                 format!("node exporter: {} closed — done", inc.alert_id),
                             );
-                            incidents.remove(&key);
+                            if let Some(i) = incidents.remove(&key) {
+                                ne_retire(i, &mut late_claims, now_ms);
+                            }
                             state.finish(&key);
                         }
                         Ok(_) => {
@@ -54888,7 +55031,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                     }
                                 );
                                 escalate(inc, &why);
-                                incidents.remove(&key);
+                                if let Some(i) = incidents.remove(&key) {
+                                ne_retire(i, &mut late_claims, now_ms);
+                            }
                                 state.finish(&key);
                             }
                         }
@@ -54901,7 +55046,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                     inc.reread_failures
                                 );
                                 escalate(inc, &why);
-                                incidents.remove(&key);
+                                if let Some(i) = incidents.remove(&key) {
+                                ne_retire(i, &mut late_claims, now_ms);
+                            }
                                 state.finish(&key);
                             } else {
                                 note(
@@ -55241,7 +55388,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                             state.start_settle(&key, now_ms);
                                         } else {
                                             state.set_unhealthy(&key, &unhealthy);
-                                            dispatch(&mut state, &mut inc, &key, 1, now_ms);
+                                            dispatch(&mut state, &mut inc, &key, 1, now_ms, &mut next_generation);
                                         }
                                         incidents.insert(key.clone(), inc);
                                     }
@@ -55251,9 +55398,14 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                 LogLevel::Debug,
                                 format!(
                                     "node exporter: polled {} alert(s), {claimed} started, {} \
-                                     incident(s) running",
+                                     incident(s) running{}",
                                     list.len(),
-                                    incidents.len()
+                                    incidents.len(),
+                                    if late_claims.is_empty() {
+                                        ""
+                                    } else {
+                                        "; hosts of an ended run still claimed"
+                                    }
                                 ),
                             );
                         }
@@ -83475,6 +83627,114 @@ fed_expire = 4000000000
             let start = method_body(src, "fn start_node_exporter_watcher(");
             assert!(start.contains("self.node_exporter_start.take()"), "started once");
             assert!(src.contains("node_exporter_gate_report("));
+        }
+
+
+        #[test]
+        fn a_batch_reply_is_routed_by_its_generation() {
+            let mut late: NeLateClaims<()> = NeLateClaims::default();
+            // the incident waits on generation 2 (sent at t=100)
+            assert_eq!(ne_route_reply(&mut late, Some((2, 100)), 2), NeReplyRoute::Accept);
+            assert_eq!(ne_route_reply(&mut late, Some((2, 100)), 1), NeReplyRoute::Stale);
+            assert_eq!(ne_route_reply(&mut late, None, 2), NeReplyRoute::Stale);
+            // a generation held by an ended incident is its late reply
+            late.hold(1, 0, vec![()]);
+            assert_eq!(ne_route_reply(&mut late, Some((2, 100)), 1), NeReplyRoute::LateReleased);
+            assert!(late.is_empty(), "released on its reply");
+            assert_eq!(ne_route_reply(&mut late, Some((2, 100)), 1), NeReplyRoute::Stale);
+        }
+
+        #[test]
+        fn a_stale_reply_does_not_advance_the_new_incident_and_a_matching_one_does() {
+            use ec2_manager::node_exporter_fix::{self as nef, BatchNext, Begin, PathKind};
+            let timing = nef::Timing {
+                settle_ms: 12 * 60_000,
+                refresh_ceiling_ms: 45 * 60_000,
+                batch_size: 1,
+                window_ms: 24 * 3_600_000,
+                max_playbook: 2,
+                max_refresh: 1,
+            };
+            let mut state = nef::NodeExporterState::new(timing);
+            let mut late: NeLateClaims<()> = NeLateClaims::default();
+            let key = "DEV1|cassandra";
+            // occurrence 1 sent generation 1 and was backstopped
+            assert_eq!(state.begin("a1", key, PathKind::Playbook, 0), Begin::Started);
+            state.finish(key);
+            late.hold(1, 0, vec![()]);
+            // occurrence 2 deploys two batches; the first is generation 2
+            assert_eq!(state.begin("a2", key, PathKind::Playbook, 10), Begin::Started);
+            state.set_unhealthy(key, &["i-0000000a".to_string(), "i-0000000b".to_string()]);
+            assert_eq!(state.next_batch(key), Some(vec!["i-0000000a".to_string()]));
+            let mut awaiting = Some((2u64, 10u64));
+            // the old run's late, CLEAN reply must not count for generation 2
+            let apply = |route: NeReplyRoute, awaiting: &mut Option<(u64, u64)>,
+                         state: &mut nef::NodeExporterState, clean: bool| {
+                if route == NeReplyRoute::Accept {
+                    *awaiting = None;
+                    Some(state.batch_done(key, clean, 20))
+                } else {
+                    None
+                }
+            };
+            let r = ne_route_reply(&mut late, awaiting, 1);
+            assert_eq!(apply(r, &mut awaiting, &mut state, true), None);
+            assert_eq!(awaiting, Some((2, 10)), "still waiting on its own batch");
+            assert_eq!(
+                state.next_batch(key),
+                Some(vec!["i-0000000a".to_string()]),
+                "the new incident has not advanced"
+            );
+            // its own reply does advance it
+            let r = ne_route_reply(&mut late, awaiting, 2);
+            assert_eq!(apply(r, &mut awaiting, &mut state, true), Some(BatchNext::Next));
+            assert_eq!(state.next_batch(key), Some(vec!["i-0000000b".to_string()]));
+        }
+
+        #[test]
+        fn a_backstopped_incident_keeps_its_host_claims_until_its_reply_or_the_cap() {
+            let set: ReaperInFlight = Arc::new(Mutex::new(HashSet::new()));
+            let mut late: NeLateClaims<InFlightGuard> = NeLateClaims::default();
+            let cap = NODE_EXPORTER_LATE_CLAIM_CAP.as_millis() as u64;
+            // generation 7 ended by the backstop with i-1 still claimed
+            let g = claim_in_flight(&set, "instance:i-1").expect("claimed");
+            late.hold(7, 1_000, vec![g]);
+            assert!(
+                claim_in_flight(&set, "instance:i-1").is_none(),
+                "a fresh incident cannot claim a host an orphaned run may be deploying to"
+            );
+            assert!(late.expire(1_000 + cap - 1, cap).is_empty(), "held until the cap");
+            assert!(claim_in_flight(&set, "instance:i-1").is_none());
+            // its late reply releases it
+            assert!(late.release(7));
+            assert!(claim_in_flight(&set, "instance:i-1").is_some(), "free again");
+
+            // or, with no reply, the 6h cap does
+            let g = claim_in_flight(&set, "instance:i-2").expect("claimed");
+            late.hold(8, 5_000, vec![g]);
+            assert!(claim_in_flight(&set, "instance:i-2").is_none());
+            assert_eq!(late.expire(5_000 + cap, cap), vec![8]);
+            assert!(late.is_empty());
+            assert!(claim_in_flight(&set, "instance:i-2").is_some(), "a lost reply cannot pin it");
+            assert!(!late.release(8), "nothing left to release");
+        }
+
+        #[test]
+        fn the_generation_travels_both_ways_and_the_backstop_retires_into_late_claims() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let ev = src.find("enum NodeExporterEvent {").unwrap();
+            assert!(src[ev..ev + 2000].contains("generation: u64"));
+            let rep = src.find("enum NodeExporterReply {").unwrap();
+            assert!(src[rep..rep + 600].contains("BatchDone { key: String, generation: u64, clean: bool }"));
+            let drain = method_body(src, "fn poll_node_exporter_events(");
+            assert!(drain.contains("BatchDone { key, generation, clean: false }"), "the stand-in echoes it");
+            let body = ne_poll_src();
+            assert!(body.contains("ne_route_reply(&mut late_claims"));
+            assert!(body.contains("late_claims.expire("));
+            assert!(!body.contains("incidents.remove(&key);"), "every end goes through ne_retire");
+            let backstop = body.find("no answer from the deploy driver").expect("the backstop");
+            assert!(body[backstop..backstop + 800].contains("ne_retire("));
         }
 
     }
