@@ -24,6 +24,7 @@
 //!   command would be read as the result. Anything unconfirmed is a failure.
 
 use base64::Engine;
+use std::time::Duration;
 
 /// The playbook that installs node exporter and its collectors.
 pub const NODE_EXPORTER_PLAYBOOK: &str = "deploy_node_exporter.yaml";
@@ -321,6 +322,86 @@ pub fn output_after_start<'a>(text: &'a str, nonce: &str) -> Option<&'a str> {
         at += line.len();
     }
     Some(&rest[..end])
+}
+
+// ---- Catching a run that has stopped making progress ----------------------
+//
+// A run ends on its DONE marker, but if the terminal is disturbed before the
+// playbook starts (a prep overlapping the typed commands) neither marker ever
+// prints, and without these rules the row would tick for the whole hour cap.
+
+/// How long after the worker has typed everything the START marker may take.
+/// It is printed by the first thing the run line does, so this is generous.
+pub const START_GRACE: Duration = Duration::from_secs(45);
+/// Backstop when the worker never reports it has finished typing: its own
+/// waits are bounded (login 45s, prep 30s, a few steps), so this is far past
+/// any healthy setup.
+pub const SETUP_CAP: Duration = Duration::from_secs(5 * 60);
+/// A started playbook that has printed nothing for this long. Ansible prints a
+/// header per task, so a quarter of an hour of silence is not a slow task.
+pub const SILENCE_CAP: Duration = Duration::from_secs(15 * 60);
+
+/// What the poller knows about the first job that has not finished.
+pub struct JobProgress {
+    /// Its START marker has been seen at least once. Sticky: the terminal
+    /// keeps 2,500 lines, so a long run's marker scrolls out, and "not on
+    /// screen now" must never be read as "never started".
+    pub started: bool,
+    /// Time since everything it needs was typed and (for a later job) the job
+    /// before it ended. `None` while the worker is still sending.
+    pub since_ready: Option<Duration>,
+    pub since_run_start: Duration,
+    /// Time since the terminal's text last changed.
+    pub since_output: Duration,
+}
+
+pub enum Stuck {
+    NeverStarted(String),
+    Silent(String),
+}
+
+impl Stuck {
+    pub fn message(&self) -> &str {
+        match self {
+            Stuck::NeverStarted(m) | Stuck::Silent(m) => m,
+        }
+    }
+}
+
+pub fn stuck_reason(p: &JobProgress) -> Option<Stuck> {
+    if !p.started {
+        if p.since_ready.is_some_and(|d| d >= START_GRACE) {
+            return Some(Stuck::NeverStarted(format!(
+                "the playbook never started: {}s after the login steps were sent there is no sign of it, \
+                 so the terminal was probably disturbed after login (typed commands did not run); \
+                 check the bastion tab",
+                START_GRACE.as_secs()
+            )));
+        }
+        if p.since_run_start >= SETUP_CAP {
+            return Some(Stuck::NeverStarted(format!(
+                "no sign of the playbook starting after {} minutes; check the bastion tab",
+                SETUP_CAP.as_secs() / 60
+            )));
+        }
+        return None;
+    }
+    if p.since_output >= SILENCE_CAP {
+        return Some(Stuck::Silent(format!(
+            "no output for {} minutes; the run may be hung, check the bastion tab",
+            SILENCE_CAP.as_secs() / 60
+        )));
+    }
+    None
+}
+
+/// Typed into the bastion when a run is given up on before it started:
+/// Ctrl+C flushes whatever is still queued as input, so a deploy that never
+/// started cannot fire later when the shell frees up, and the vault password
+/// is dropped from the shell's environment. (Never sent for a started run: it
+/// would kill a playbook that is genuinely working.)
+pub fn cancel_unstarted_bytes() -> Vec<u8> {
+    format!("\u{3} unset {PASSWORD_VAR}\r").into_bytes()
 }
 
 /// The exit code printed by the DONE marker, if the run has ended.
@@ -803,5 +884,61 @@ mod tests {
         assert!(matches!(deploy_verdict(&dup, "abc"), DeployVerdict::Failed(_)), "{dup}");
         assert!(dup.contains("aws-y/dup") && dup.contains("aws-z/dup"), "both candidates are named: {dup}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ---- Catching a run that has stopped making progress -------------------
+
+    fn progress(started: bool, since_ready: Option<u64>, since_start: u64, since_output: u64) -> JobProgress {
+        JobProgress {
+            started,
+            since_ready: since_ready.map(Duration::from_secs),
+            since_run_start: Duration::from_secs(since_start),
+            since_output: Duration::from_secs(since_output),
+        }
+    }
+
+    #[test]
+    fn a_run_still_being_typed_is_not_stuck() {
+        // The worker has not finished sending; logging in can be slow.
+        assert!(stuck_reason(&progress(false, None, 120, 120)).is_none());
+    }
+
+    #[test]
+    fn a_playbook_that_never_starts_is_caught_soon_after_everything_was_sent() {
+        assert!(stuck_reason(&progress(false, Some(START_GRACE.as_secs() - 1), 60, 60)).is_none());
+        let s = stuck_reason(&progress(false, Some(START_GRACE.as_secs() + 1), 60, 60)).expect("stuck");
+        assert!(matches!(s, Stuck::NeverStarted(_)));
+        assert!(s.message().contains("bastion tab"), "{}", s.message());
+    }
+
+    #[test]
+    fn the_setup_backstop_catches_a_worker_that_never_reports() {
+        assert!(stuck_reason(&progress(false, None, SETUP_CAP.as_secs() - 1, 0)).is_none());
+        assert!(matches!(
+            stuck_reason(&progress(false, None, SETUP_CAP.as_secs() + 1, 0)),
+            Some(Stuck::NeverStarted(_))
+        ));
+    }
+
+    #[test]
+    fn a_running_playbook_is_never_called_never_started() {
+        // Once started, how long ago everything was sent is irrelevant.
+        assert!(stuck_reason(&progress(true, Some(10_000), 10_000, 5)).is_none());
+    }
+
+    #[test]
+    fn a_running_playbook_that_goes_silent_is_caught_but_a_quiet_one_is_not() {
+        assert!(stuck_reason(&progress(true, Some(900), 900, SILENCE_CAP.as_secs() - 1)).is_none());
+        let s = stuck_reason(&progress(true, Some(900), 2000, SILENCE_CAP.as_secs() + 1)).expect("stuck");
+        assert!(matches!(s, Stuck::Silent(_)));
+        assert!(s.message().contains("no output"), "{}", s.message());
+    }
+
+    #[test]
+    fn cancelling_a_run_that_never_started_flushes_input_and_drops_the_password() {
+        let bytes = String::from_utf8(cancel_unstarted_bytes()).unwrap();
+        assert!(bytes.starts_with('\u{3}'), "Ctrl+C first, so queued input is flushed");
+        assert!(bytes.contains(&format!("unset {PASSWORD_VAR}")));
+        assert!(bytes.ends_with('\r'));
     }
 }

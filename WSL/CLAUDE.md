@@ -289,6 +289,135 @@ CARGO_TARGET_DIR=/tmp/ec2m cargo build --release --target x86_64-pc-windows-gnu 
 
 ## Architecture notes
 
+### Scripts wait for the prep terminal to finish
+
+Every Scripts run that logs in to a box (Bastion New User / Delete / Restore,
+Vault IAM, Vault Health, Ansible Deploy / the node-exporter and Filebeat
+playbooks) runs through `run_script_worker`. It used to treat **the first
+prompt redraw** after the prep as "prep finished". The prep is about ten
+commands and each one redraws a prompt — measured on a real bash: ten redraws
+before the last command completed — so the next step was typed into a shell
+that was still prepping, and the two interleaved. A second, automatic prep
+(`initial_match`, which fires on the first sight of `root` / `ec2-user`) could
+start at any step of a run and collide the same way.
+
+- **The end of the prep is now observable.** `prep_terminal_command` is
+  followed by `PrepGate::marker_command`: a `printf` that prints
+  `__PREP_OK_<nonce>__` inside a terminal-title escape (nothing is drawn), then
+  `clear`. The output loop hands every chunk to `session.prep.feed`;
+  `wait_idle` returns when the marker has been seen. The marker is assembled
+  by the remote shell (`printf ... %s`), so the echoed command line never
+  contains it — `the_echoed_command_line_does_not_complete_the_gate`.
+- **The worker waits for it, never for a guess.** `PREP_SETTLE` (a fixed 800 ms
+  sleep) is gone. After the marker the worker waits for the shell to go quiet
+  (`PREP_QUIET`, 400 ms) because the prep's closing `clear` redraws one more
+  prompt, which would otherwise be mistaken for the next step finishing.
+- **Before the first step and before every step** the worker waits for no prep
+  to be in flight, so a run that starts the instant the automatic prep fires
+  waits for it instead of typing into it.
+- **A script owns the prep for its session.** Spawning a run sets
+  `ps1_auto_sent`, so the automatic prep cannot start mid-script. A run with no
+  prep step of its own (Vault IAM) on a session nobody has prepped gets one
+  first (`needs_prep`), which is what the automatic prep used to do for it.
+- **Bounded, never a hang.** `SCRIPT_PREP_WAIT` (30 s). If the marker never
+  arrives the gate is released, the log says `prep marker missed ... (TIMEOUT)`
+  and the run carries on — the same trade the prompt waits already make.
+- **Tested against a simulated shell**, not by source scans alone:
+  `a_step_is_never_sent_while_the_prep_terminal_is_still_running` reproduced the
+  bug (the next step went out 503 ms before the prep finished) and passes now.
+  Not tested against a real SSM session; see the log lines
+  `prep terminal finished in Nms` for the real timing.
+
+#### A stuck Ansible run ends instead of ticking
+
+`poll_agent_rem_node_run` used to end a job only on its DONE marker, a closed
+tab, a session that never opened, or the one-hour cap — so a terminal disturbed
+before the playbook started left the row at "Logging in to the bastion…" with
+the timer running for an hour. `ansible_deploy::stuck_reason` (pure, tested)
+now ends it:
+
+- **Never started:** `START_GRACE` (45 s) after the script worker reports it has
+  typed everything (and, for a later playbook, after the previous one ended), or
+  `SETUP_CAP` (5 min) if the worker never reports. The tab gets Ctrl+C — which
+  flushes still-queued input so a deploy that "never started" cannot fire later
+  — and `unset` of the vault password variable (`cancel_unstarted_bytes`).
+- **Went silent:** a started run whose terminal text has not changed for
+  `SILENCE_CAP` (15 min). Reported, **not cancelled**: it may still be running.
+- **"Started" is sticky** (`AgentRemNodeJob.started`). The terminal keeps 2,500
+  lines and a long run's START marker scrolls out; reading "not on screen" as
+  "never started" would Ctrl+C a healthy playbook.
+- Every unfinished job is ended `Unconfirmed` with the reason, so the dialog
+  row, the log and (minimized) the chip all say it failed.
+
+### Minimizing dialogs (the `-` button and the chips)
+
+Every working dialog has a right-aligned `-` as the first row of its body
+(`minimize_row`). Minimizing hides the window and leaves a **chip** in the top
+bar, right of Edit (`render_dock_chips`); clicking the chip restores the
+dialog where it was. Nothing re-opens a minimized dialog on its own, and
+nothing is persisted: minimized state is session-only. Spec:
+`docs/superpowers/specs/2026-11-30-dialog-minimize-design.md`.
+
+- **The state is `ec2_manager::dialog_dock::DockedDialogs`** (pure, no egui,
+  tested in the lib) on `App.dock`. A dialog is keyed by a **stable string**
+  (`"vault_health"`, `"jira_ticket:ABC-1"`), never its title: some titles
+  carry an instance name or gain a summary.
+- **The three calls at a call site**, placed immediately before the
+  `egui::Window::new(...)` statement: `dock.begin(&key, title)` (false means
+  minimized: put the state back and `return`/`continue`), `.id(Id::new(key))`
+  on the window, and `minimize_row(ui)` first in the body, with
+  `dock.minimize(&key)` after the `.show(...)`. **`egui::Window::new` stays at
+  the call site** — the source scans match it.
+- **Entries live only while their dialog calls `begin` each frame.**
+  `begin_frame` / `end_frame` in `update` sweep the rest, so a dialog whose
+  gate closed (or whose state was dropped) loses its chip even while
+  minimized. The dialog's own gate re-check stays authoritative.
+- **Progress must not live inside the `.show` closure, and the `begin` check
+  goes AFTER anything that has to keep running while hidden** (draining a
+  worker channel, polling a login test). `render_disk_script_dialog` drains
+  its channel before `begin` for exactly this reason.
+- **A chip flashes only for dialogs that stay open while they work** (Disk
+  Utilization Check, Bastion User Sync, Cassandra Cert, Instance Protection,
+  Fix Missing Agent Info / Ansible Deploy). `dock.set_running(key)` pulses it
+  yellow, `dock.report(key, Good | Bad, detail)` flashes it green or red until
+  the dialog is restored. `report` is a no-op unless the dialog is minimized
+  and for a key that is not on screen, so a result for a closed dialog cannot
+  revive a chip. Chip text differs per status (`[-]`, `[...]`, `[ok]`, `[!]`);
+  colour is never the only signal.
+- **Launchers are minimize-only.** Bastion New User / Delete / Restore, Vault
+  IAM and Vault Health Check set their dialog state to `None` on Run — the run
+  continues in terminal tabs and ends in a separate popup — so there is no
+  dialog left to flash. Same for Schedule restart (a form).
+- **Not minimizable** (`NO_MINIMIZE_FNS` in the tests): decisions, confirms
+  whose tick is the guard (ASG capacity, instance refresh), result popups, the
+  Scheduled restart window (it deliberately cannot be dismissed), and
+  everything inside `update`. A new window must be docked or added to that list
+  on purpose: `every_window_is_docked_or_a_listed_decision_popup`.
+- **A minimized Jira Tickets or On-Call Alerts window releases its badge-poll
+  flag.** Those polls stand down "while the window is open" because the window
+  refreshes itself; a hidden window does not.
+- **Opening a minimized dialog restores it.** Every opener and toggle calls
+  `reveal_if_minimized(key)`: singletons (Disk Utilization, User Sync, Vault
+  Health, Cassandra, Manage Accounts, the toolbar Jira / Alerts / Port Forwards
+  buttons...) restore the existing dialog and return, so a running job and
+  typed text survive; row-specific ones (Open in VS Code, connection setup,
+  add forward, Instance Protection, the script editor) restore the key and
+  then replace the dialog with the new request. Without this a menu click on a
+  minimized dialog did nothing, or the toolbar button *closed* it.
+- **egui never forgets a hidden window's layer**, so `close_top_window_on_escape`
+  skips minimized tickets and alerts; otherwise Escape pressed in a terminal
+  would close a window nobody can see.
+- **Anything a loop takes out of a window's state before `begin` has to be put
+  back on the minimized path** (`render_jira_ticket_windows` takes its four
+  editors first). Hiding must never discard typed text.
+- **A failure is sticky and a refused start is not "running".** `report` will
+  not turn a Bad chip Good (a failed disk upgrade is followed by a successful
+  re-check); `set_running` is called only once a worker really starts, and
+  `clear_running` covers a forgotten job.
+- **Cassandra reports from the accepted-event path only**
+  (`cassandra_event_verdict`, called after the stale-event branch returns), so
+  a forgotten job's late event cannot flash a chip.
+
 ### Windows embedded terminal
 
 The GUI uses ConPTY (via `portable-pty`) exclusively for embedded terminal sessions. Only PowerShell 7, Windows PowerShell, and Command Prompt are supported as embedded shells on Windows. Git Bash/MSYS2/winpty are **not** used for embedded sessions.

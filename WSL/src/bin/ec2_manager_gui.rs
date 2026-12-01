@@ -1300,6 +1300,9 @@ mod gui {
         /// commands (e.g. `sudo systemctl daemon-reload`) consume queued
         /// stdin bytes as their own input, so subsequent pasted lines get
         /// echoed but never executed.
+        /// Whether a prep is still running, observed from its end marker (see
+        /// `PrepGate`). Scripts wait on this before typing anything.
+        prep: Arc<ec2_manager::prep_gate::PrepGate>,
         prompt_ready: Arc<(Mutex<u64>, Condvar)>,
         /// Whether the cursor was at a prompt at the end of the previous
         /// parser frame. Used to bump `prompt_ready` only on a false→true
@@ -2355,6 +2358,15 @@ mod gui {
         /// The tab was open at least once, so a later absence means it was
         /// closed rather than not yet open.
         seen: bool,
+        /// When the script worker reported it had typed every step. `None`
+        /// while it is still sending (a slow login included).
+        sent_at: Option<Instant>,
+        /// When the previous playbook in this session ended.
+        prev_done_at: Option<Instant>,
+        /// The terminal text as of the last change, and when that was: a
+        /// started run that prints nothing for a long time is not running.
+        last_hash: u64,
+        last_output_at: Instant,
     }
 
     /// One playbook run within an [`AgentRemNodeRun`].
@@ -2364,6 +2376,9 @@ mod gui {
         name: String,
         nonce: String,
         done: bool,
+        /// Its START marker has been seen at least once. Remembered, because
+        /// the terminal keeps 2,500 lines and a long run's marker scrolls out.
+        started: bool,
     }
 
     /// What Run hands to the node-exporter starter: the validated request and
@@ -9476,6 +9491,63 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         flashing_color(ui, 255, 205, 0)
     }
 
+    use ec2_manager::dialog_dock::DockStatus;
+
+    /// Dock key for the agent remediation dialog: one per mode, so a chip says
+    /// whether it is Ansible Deploy or Fix Missing Agent Info.
+    fn agent_rem_dock_key(ansible_only: bool) -> String {
+        if ansible_only { "agent_rem:ansible" } else { "agent_rem:fix" }.to_string()
+    }
+
+    /// A right-aligned `-` as its own row at the top of a dialog body.
+    /// True when clicked; the caller then calls `dock.minimize(key)` after
+    /// the window closure (the closure cannot borrow the dock).
+    fn minimize_row(ui: &mut egui::Ui) -> bool {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+            ui.small_button("-").on_hover_text("Minimize").clicked()
+        })
+        .inner
+    }
+
+    /// One chip per minimized dialog. Click restores it. Text differs per
+    /// status; colour is only the extra: yellow pulse while running, green or
+    /// red pulse once a run finished, until the dialog is restored.
+    fn render_dock_chips(ui: &mut egui::Ui, dock: &mut ec2_manager::dialog_dock::DockedDialogs) {
+        let chips: Vec<_> = dock.minimized().into_iter().cloned().collect();
+        if chips.is_empty() {
+            return;
+        }
+        let mut restore: Option<String> = None;
+        egui::ScrollArea::horizontal()
+            .id_salt("dock_chips")
+            .max_width(ui.available_width())
+            .auto_shrink([true, true])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for e in &chips {
+                        let mut btn = egui::Button::new(e.chip_label());
+                        match e.status {
+                            DockStatus::Running => btn = btn.fill(flashing_yellow(ui)),
+                            DockStatus::Good => btn = btn.fill(flashing_color(ui, 60, 190, 90)),
+                            DockStatus::Bad => btn = btn.fill(flashing_color(ui, 230, 70, 70)),
+                            DockStatus::Idle => {}
+                        }
+                        let hover = if e.detail.is_empty() {
+                            e.title.clone()
+                        } else {
+                            format!("{}\n{}", e.title, e.detail)
+                        };
+                        if ui.add(btn).on_hover_text(hover).clicked() {
+                            restore = Some(e.key.clone());
+                        }
+                    }
+                });
+            });
+        if let Some(key) = restore {
+            dock.restore(&key);
+        }
+    }
+
     /// Whether a delete has every confirmation it needs.
     ///
     /// An ordinary delete needs one tick. A protected name needs a second,
@@ -11434,6 +11506,210 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
     /// `secondary_mirror_step_matches_its_wait` now pins the two together.
     const SECONDARY_MIRROR_MARK: &str = "UID_NUM=$(stat -c %u";
 
+    /// How long a script waits for a prep to report that it has finished
+    /// before carrying on (the prep is ~10 commands over SSM; a slow box
+    /// takes a few seconds, a broken one never reports).
+    const SCRIPT_PREP_WAIT: Duration = Duration::from_secs(30);
+
+    /// Send each command, waiting for the remote shell prompt to
+    /// redraw before the next (falling back to a timeout so a
+    /// missed prompt-redraw never wedges the run).
+    #[allow(clippy::too_many_arguments)]
+    fn run_script_worker(
+        writer: Arc<Mutex<Box<dyn Write + Send>>>,
+        prompt_ready: Arc<(Mutex<u64>, Condvar)>,
+        prep: Arc<ec2_manager::prep_gate::PrepGate>,
+        steps: Vec<String>,
+        wait_for_login: bool,
+        // The session has not been prepped and the script has no prep step of
+        // its own: prep it first, and wait for it, as the automatic prep did.
+        needs_prep: bool,
+        // How long to wait for a prep to report that it has finished.
+        prep_wait: Duration,
+        done_tx: Sender<u64>,
+        tab_id: u64,
+        log_tx: Sender<String>,
+        label: String,
+    ) {
+        const LOGIN_WAIT: Duration = Duration::from_secs(45);
+        // Quick commands (assignments, cd, groupadd, useradd) return
+        // instantly when their prompt-bump fires; the timeout only
+        // bites when a bump is missed (echo + new prompt arrived in
+        // one frame), so keep it short. The create script does
+        // 4096-bit keygen (slow); delete is quicker.
+        const STEP_WAIT: Duration = Duration::from_secs(6);
+        const CREATE_WAIT: Duration = Duration::from_secs(30);
+        const DELETE_WAIT: Duration = Duration::from_secs(15);
+        const SETTLE: Duration = Duration::from_millis(150);
+        // The prep is about ten commands, each of which redraws a prompt, so
+        // "a prompt appeared" cannot tell us it is finished. It is followed
+        // by a marker (see `PrepGate`) and we wait for that instead. Once it
+        // is seen, its closing `clear` still redraws one prompt: let the
+        // shell go quiet so that redraw is not mistaken for a step finishing.
+        const PREP_QUIET: Duration = Duration::from_millis(400);
+        const PREP_QUIET_MAX: Duration = Duration::from_secs(3);
+
+        let snapshot = || {
+            let (lock, _) = &*prompt_ready;
+            lock.lock().map(|g| *g).unwrap_or(0)
+        };
+        // Returns true if it timed out (prompt bump missed).
+        let wait_advance = |pre: u64, timeout: Duration| -> bool {
+            let (lock, cvar) = &*prompt_ready;
+            match lock.lock() {
+                Ok(guard) => match cvar
+                    .wait_timeout_while(guard, timeout, |c| *c == pre)
+                {
+                    Ok((_g, res)) => res.timed_out(),
+                    Err(_) => true,
+                },
+                Err(_) => true,
+            }
+        };
+
+        let wait_quiet = || {
+            let started = Instant::now();
+            let mut last = snapshot();
+            let mut since = Instant::now();
+            while started.elapsed() < PREP_QUIET_MAX && since.elapsed() < PREP_QUIET {
+                std::thread::sleep(Duration::from_millis(25));
+                let now = snapshot();
+                if now != last {
+                    last = now;
+                    since = Instant::now();
+                }
+            }
+        };
+        // Nothing may be typed while a prep is still running (the automatic
+        // one at login, or an earlier step's). Bounded, so a prep that never
+        // reports cannot wedge the run.
+        let wait_prep_idle = |what: &str| {
+            // Only a prep that was actually running leaves a stray prompt
+            // redraw behind. Waiting for quiet when nothing was running would
+            // add its delay to every ordinary step of every script.
+            let was_running = prep.in_flight();
+            if !prep.wait_idle(prep_wait) {
+                prep.give_up();
+                let _ = log_tx.send(format!(
+                    "[{label}] {what}: prep marker missed after {}s (TIMEOUT), carrying on",
+                    prep_wait.as_secs()
+                ));
+            }
+            if was_running {
+                wait_quiet();
+            }
+        };
+        // One prep, start to finish: send it with its end marker, then wait
+        // for the marker. False when the terminal can no longer be written to.
+        let run_prep = || -> bool {
+            let nonce = prep.arm();
+            // No git exports: the built-in user scripts run as root and don't
+            // touch git.
+            let mut bytes = prep_terminal_command(None);
+            bytes.extend_from_slice(&ec2_manager::prep_gate::PrepGate::marker_command(&nonce));
+            {
+                let Ok(mut w) = writer.lock() else {
+                    return false;
+                };
+                if w.write_all(&bytes).is_err() {
+                    return false;
+                }
+                let _ = w.flush();
+            }
+            let t = Instant::now();
+            wait_prep_idle("prep terminal");
+            let _ = log_tx.send(format!(
+                "[{label}] prep terminal finished in {}ms",
+                t.elapsed().as_millis()
+            ));
+            true
+        };
+
+        if wait_for_login {
+            let pre = snapshot();
+            let t = Instant::now();
+            let to = wait_advance(pre, LOGIN_WAIT);
+            let _ = log_tx.send(format!(
+                "[{label}] login wait {}ms{}",
+                t.elapsed().as_millis(),
+                if to { " (timeout)" } else { "" }
+            ));
+            std::thread::sleep(SETTLE);
+        }
+
+        // The automatic prep fires on the first prompt it sees, which is the
+        // same moment this run starts: wait for it before the first step.
+        wait_prep_idle("login");
+        if needs_prep && !run_prep() {
+            return;
+        }
+
+        let total = steps.len();
+        for (i, step) in steps.into_iter().enumerate() {
+            let is_prep = step == PREP_STEP_SENTINEL;
+            if !is_prep {
+                wait_prep_idle("before step");
+            }
+            let pre = snapshot();
+            let step_wait = if step.starts_with("bash /root/create_new_user.sh") {
+                CREATE_WAIT
+            } else if step.starts_with("bash /root/delete_user.sh") {
+                DELETE_WAIT
+            } else if step.contains(SECONDARY_MIRROR_MARK) {
+                // Secondary EFS-home wait + mirror (retries up to ~24s).
+                Duration::from_secs(40)
+            } else {
+                STEP_WAIT
+            };
+            let shown = if is_prep {
+                "prep terminal".to_string()
+            } else {
+                truncate(&step, 70)
+            };
+            let _ = log_tx.send(format!(
+                "[{label}] step {}/{} -> {shown}",
+                i + 1,
+                total
+            ));
+            if is_prep {
+                if !run_prep() {
+                    return;
+                }
+                let _ = log_tx.send(format!("[{label}] step {}/{} done", i + 1, total));
+                std::thread::sleep(SETTLE);
+                continue;
+            }
+            {
+                let Ok(mut w) = writer.lock() else {
+                    return;
+                };
+                let mut line = step.into_bytes();
+                line.push(b'\r');
+                if w.write_all(&line).is_err() {
+                    return;
+                }
+                let _ = w.flush();
+            }
+            let t = Instant::now();
+            let timed_out = wait_advance(pre, step_wait);
+            let _ = log_tx.send(format!(
+                "[{label}] step {}/{} done in {}ms{}",
+                i + 1,
+                total,
+                t.elapsed().as_millis(),
+                if timed_out {
+                    " (TIMEOUT — prompt bump missed)"
+                } else {
+                    ""
+                }
+            ));
+            std::thread::sleep(SETTLE);
+        }
+        // Signal that this tab's steps are all done (used to trigger
+        // post-create SSH verification once both bastions finish).
+        let _ = done_tx.send(tab_id);
+    }
+
     #[derive(Debug, PartialEq, Eq)]
     struct RowAction {
         select: bool,
@@ -12878,6 +13154,8 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         /// `egui::Context` first exists — without one the thread can deliver
         /// a count and never wake the UI to draw it.
         alerts_badge_poll_started: bool,
+        /// Minimized dialogs, shown as chips right of Edit. Session-only.
+        dock: ec2_manager::dialog_dock::DockedDialogs,
         /// Same arrangement for the ticket badge: `App::new` decides whether
         /// it is *due* (the Jira gate passes), and the first `update` is
         /// what starts it, because that is where a `Context` exists to wake
@@ -13812,6 +14090,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 alerts_count_error: None,
                 alerts_window_open: alerts_window_open_flag,
                 alerts_badge_poll_started: false,
+                dock: Default::default(),
                 jira_badge_poll_due: false,
                 jira_badge_poll_started: false,
                 jira_enabled,
@@ -17406,11 +17685,19 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 })
                 .collect();
 
+            // Minimized: keep the state, draw nothing.
+            let dock_key = "port_forwards".to_string();
+            if !self.dock.begin(&dock_key, "Port Forwards") {
+                return;
+            }
+            let mut minimize = false;
             egui::Window::new("Port Forwards")
+                .id(egui::Id::new(dock_key.as_str()))
                 .open(&mut open)
                 .resizable(true)
                 .default_width(560.0)
                 .show(ctx, |ui| {
+                    minimize |= minimize_row(ui);
                     ui.horizontal(|ui| {
                         egui::ComboBox::from_id_salt("pf_add_to_env")
                             .selected_text("Add forward to environment")
@@ -17846,11 +18133,15 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         });
                     }
                 });
+            if minimize {
+                self.dock.minimize(&dock_key);
+            }
 
             if let Some(row) = open_login {
                 self.open_port_forward_login(&row);
             }
             if let Some(row) = open_add_forward {
+                let _ = self.reveal_if_minimized("add_forward");
                 self.add_forward_dialog = Some(AddForwardDialog {
                     account_id: row.account_id.clone(),
                     env: row.env.clone(),
@@ -17861,6 +18152,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 });
             }
             if let Some((account_id, env, label)) = open_add_new {
+                let _ = self.reveal_if_minimized("add_forward");
                 self.add_forward_dialog = Some(AddForwardDialog {
                     account_id,
                     env,
@@ -17930,6 +18222,8 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         /// saved. Available on every row, whatever its status — the case this
         /// exists for is a setup that used to work and stopped.
         fn open_port_forward_login(&mut self, row: &PortForwardRow) {
+            // Minimized: bring it back, then replace it with this request.
+            let _ = self.reveal_if_minimized("pf_login");
             // An account nobody has loaded yet (newly granted, never
             // selected) has no inventory, so the dropdowns would be empty
             // with nothing saying why. Ask for it; the dialog re-reads the
@@ -18301,13 +18595,22 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             let mut window_open = true;
             let mut do_add = false;
             let mut do_cancel = false;
+            // Minimized: keep the state, draw nothing.
+            let dock_key = "add_forward".to_string();
+            if !self.dock.begin(&dock_key, &format!("{} - add forward", dlg.label)) {
+                self.add_forward_dialog = Some(dlg);
+                return;
+            }
+            let mut minimize = false;
             egui::Window::new(format!("{} - add forward", dlg.label))
+                .id(egui::Id::new(dock_key.as_str()))
                 .collapsible(false)
                 .resizable(false)
                 .open(&mut window_open)
                 .pivot(egui::Align2::CENTER_CENTER)
                 .default_pos(ctx.content_rect().center())
                 .show(ctx, |ui| {
+                    minimize |= minimize_row(ui);
                     egui::Grid::new("add_forward_grid").num_columns(2).show(ui, |ui| {
                         ui.label("Host:");
                         ui.add(
@@ -18345,6 +18648,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         }
                     });
                 });
+            if minimize {
+                self.dock.minimize(&dock_key);
+            }
             let mut keep_open = window_open && !do_cancel;
             if do_add {
                 match self.try_add_user_forward(&dlg) {
@@ -18433,13 +18739,22 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 );
             };
 
+            // Minimized: keep the state, draw nothing.
+            let dock_key = "pf_login".to_string();
+            if !self.dock.begin(&dock_key, &format!("{} — connection setup", dlg.label)) {
+                self.port_forward_login = Some(dlg);
+                return;
+            }
+            let mut minimize = false;
             egui::Window::new(format!("{} — connection setup", dlg.label))
+                .id(egui::Id::new(dock_key.as_str()))
                 .collapsible(false)
                 .resizable(false)
                 .open(&mut window_open)
                 .pivot(egui::Align2::CENTER_CENTER)
                 .default_pos(ctx.content_rect().center())
                 .show(ctx, |ui| {
+                    minimize |= minimize_row(ui);
                     if no_bastions {
                         let why = if !inventory_loaded {
                             "No inventory has loaded for this account yet, so there are no \
@@ -18606,6 +18921,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         }
                     });
                 });
+            if minimize {
+                self.dock.minimize(&dock_key);
+            }
 
             if do_reload_inventory {
                 self.refresh_profile(&dlg.account_id, true);
@@ -18628,6 +18946,8 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         /// known and the user opted out of the prompt) or opens the
         /// pem-selection dialog.
         fn open_in_vscode(&mut self, instance: &Instance) {
+            // Minimized: bring it back, then replace it with this request.
+            let _ = self.reveal_if_minimized("open_vscode");
             let resolved = self
                 .profile_inventory_cache
                 .iter()
@@ -18907,13 +19227,22 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             // forwards can be re-resolved against it outside the closure.
             let mut rehosted: Option<String> = None;
 
+            // Minimized: keep the state, draw nothing.
+            let dock_key = "open_vscode".to_string();
+            if !self.dock.begin(&dock_key, "Open in VS Code") {
+                self.pem_dialog = Some(dlg);
+                return;
+            }
+            let mut minimize = false;
             egui::Window::new("Open in VS Code")
+                .id(egui::Id::new(dock_key.as_str()))
                 .collapsible(false)
                 .resizable(false)
                 .open(&mut window_open)
                 .pivot(egui::Align2::CENTER_CENTER)
                 .default_pos(ctx.content_rect().center())
                 .show(ctx, |ui| {
+                    minimize |= minimize_row(ui);
                     ui.label(format!("Instance: {}", dlg.instance_id));
                     ui.label(format!(
                         "Account: {}    Region: {}",
@@ -19177,6 +19506,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         }
                     });
                 });
+            if minimize {
+                self.dock.minimize(&dock_key);
+            }
 
             // A newly picked hosts file re-resolves the forwards, keeping
             // whatever the user had already unticked.
@@ -19278,13 +19610,22 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             let mut do_save = false;
             let mut do_cancel = false;
 
+            // Minimized: keep the state, draw nothing.
+            let dock_key = "settings_pem".to_string();
+            if !self.dock.begin(&dock_key, "Update VS Code Pem") {
+                self.settings_pem_dialog = Some(dlg);
+                return;
+            }
+            let mut minimize = false;
             egui::Window::new("Update VS Code Pem")
+                .id(egui::Id::new(dock_key.as_str()))
                 .collapsible(false)
                 .resizable(false)
                 .open(&mut window_open)
                 .pivot(egui::Align2::CENTER_CENTER)
                 .default_pos(ctx.content_rect().center())
                 .show(ctx, |ui| {
+                    minimize |= minimize_row(ui);
                     ui.label("Account:");
                     let current_label = self
                         .config
@@ -19431,6 +19772,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         }
                     });
                 });
+            if minimize {
+                self.dock.minimize(&dock_key);
+            }
 
             if do_save {
                 // Empty env: the account-wide entry every environment falls
@@ -19476,7 +19820,15 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             let mut move_up: Option<usize> = None;
             let mut move_down: Option<usize> = None;
 
+            // Minimized: keep the state, draw nothing.
+            let dock_key = "manage_accounts".to_string();
+            if !self.dock.begin(&dock_key, "Manage Accounts") {
+                self.manage_accounts_dialog = Some(dlg);
+                return;
+            }
+            let mut minimize = false;
             egui::Window::new("Manage Accounts")
+                .id(egui::Id::new(dock_key.as_str()))
                 .collapsible(false)
                 .resizable(true)
                 .default_width(560.0)
@@ -19484,6 +19836,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 .pivot(egui::Align2::CENTER_CENTER)
                 .default_pos(ctx.content_rect().center())
                 .show(ctx, |ui| {
+                    minimize |= minimize_row(ui);
                     ui.label("Order decides how accounts appear in the legend and every dropdown.");
                     ui.separator();
 
@@ -19840,6 +20193,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         });
                     });
                 });
+            if minimize {
+                self.dock.minimize(&dock_key);
+            }
 
             if let Some(idx) = move_up {
                 dlg.rows.swap(idx - 1, idx);
@@ -20038,7 +20394,15 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 )
             };
 
+            // Minimized: keep the state, draw nothing.
+            let dock_key = "discovery_wizard".to_string();
+            if !self.dock.begin(&dock_key, &title) {
+                self.discovery_wizard = Some(wiz);
+                return;
+            }
+            let mut minimize = false;
             egui::Window::new(title)
+                .id(egui::Id::new(dock_key.as_str()))
                 .collapsible(false)
                 .resizable(true)
                 .default_width(560.0)
@@ -20046,6 +20410,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 .pivot(egui::Align2::CENTER_CENTER)
                 .default_pos(ctx.content_rect().center())
                 .show(ctx, |ui| {
+                    minimize |= minimize_row(ui);
                     // ONE scroll area around the whole body. The environments
                     // list is unbounded and this window cannot be dragged, so
                     // without it Save goes past the bottom edge unreachable --
@@ -20285,6 +20650,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         });
                     });
                 });
+            if minimize {
+                self.dock.minimize(&dock_key);
+            }
 
             if let Some(idx) = move_up {
                 wiz.rows.swap(idx - 1, idx);
@@ -20501,13 +20869,21 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 return;
             }
             let mut window_open = true;
+            // Minimized: keep the state, draw nothing.
+            let dock_key = "file_browser_defaults".to_string();
+            if !self.dock.begin(&dock_key, "File Browser Defaults") {
+                return;
+            }
+            let mut minimize = false;
             egui::Window::new("File Browser Defaults")
+                .id(egui::Id::new(dock_key.as_str()))
                 .collapsible(false)
                 .resizable(false)
                 .open(&mut window_open)
                 .pivot(egui::Align2::CENTER_CENTER)
                 .default_pos(ctx.content_rect().center())
                 .show(ctx, |ui| {
+                    minimize |= minimize_row(ui);
                     ui.label("Bastion default path ({{user}} = SSH login for the environment):");
                     let mut bastion = self
                         .config
@@ -20607,6 +20983,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         }
                     });
                 });
+            if minimize {
+                self.dock.minimize(&dock_key);
+            }
             if !window_open {
                 let _ = self.config.save();
                 self.show_file_browser_defaults = false;
@@ -21003,6 +21382,19 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             self.save_config_quietly("the Jira seen list");
         }
 
+        /// True when `key` was minimized and has now been brought back. The
+        /// caller then returns instead of replacing, closing or ignoring a
+        /// dialog that already exists: a menu click on a minimized dialog
+        /// must show it, with its state (a running job, typed text) intact.
+        fn reveal_if_minimized(&mut self, key: &str) -> bool {
+            if self.dock.is_minimized(key) {
+                self.dock.restore(key);
+                true
+            } else {
+                false
+            }
+        }
+
         /// Open a ticket's window, or raise the one it already has.
         ///
         /// Identity is the ticket key, so clicking the same row twice never
@@ -21015,6 +21407,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             if self.jira_tickets.iter().any(|w| w.key == key) {
                 // Already open: bring it to the front rather than adding a
                 // duplicate. egui keys the window on the same id.
+                if self.reveal_if_minimized(&format!("jira_ticket:{key}")) {
+                    return;
+                }
                 ctx.move_to_top(egui::LayerId::new(
                     egui::Order::Middle,
                     egui::Id::new(("jira_ticket", key.as_str())),
@@ -21650,6 +22045,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 return;
             }
             if self.alert_windows.iter().any(|w| w.id == id) {
+                if self.reveal_if_minimized(&format!("alert:{id}")) {
+                    return;
+                }
                 ctx.move_to_top(egui::LayerId::new(
                     egui::Order::Middle,
                     egui::Id::new(("alert_detail", id.as_str())),
@@ -22617,12 +23015,26 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             let scope_was = scope;
             let mut apply_days = false;
 
+            // Minimized: keep the state, draw nothing.
+            let dock_key = "jira_tickets".to_string();
+            if !self.dock.begin(&dock_key, "Jira Tickets") {
+                // A minimized window does not refresh itself, so the
+                // background badge poll must not stand down for it.
+                self.jira_window_open
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+            self.jira_window_open
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            let mut minimize = false;
             egui::Window::new("Jira Tickets")
+                .id(egui::Id::new(dock_key.as_str()))
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(true)
                 .default_size([940.0, 460.0])
                 .show(ctx, |ui| {
+                    minimize |= minimize_row(ui);
                     let unread = self.jira_unread.clone();
                     let (rows, error, search_error, fetched_at, days_error) = {
                         let w = self.jira_window.as_ref().expect("checked above");
@@ -22880,6 +23292,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                 });
                         });
                 });
+            if minimize {
+                self.dock.minimize(&dock_key);
+            }
 
             // Write the widget-owned values back before anything else reads
             // them, then act on what was clicked.
@@ -23115,6 +23530,18 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     _ => key.clone(),
                 };
                 let mut open = true;
+                // Minimized: keep the state, draw nothing.
+                let dock_key = format!("jira_ticket:{key}");
+                if !self.dock.begin(&dock_key, &title) {
+                    // The editors were taken out of the window above; put
+                    // them back or minimizing would throw away what was typed.
+                    self.jira_tickets[idx].desc_edit = desc_edit;
+                    self.jira_tickets[idx].comment_edit = comment_edit;
+                    self.jira_tickets[idx].due_edit = due_edit;
+                    self.jira_tickets[idx].pending_transition = pending;
+                    continue;
+                }
+                let mut minimize = false;
                 egui::Window::new(title)
                     // Identity is the ticket key, not the title -- the title
                     // gains the summary the moment the fetch lands, and a
@@ -23125,6 +23552,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     .resizable(true)
                     .default_size([620.0, 520.0])
                     .show(ctx, |ui| {
+                        minimize |= minimize_row(ui);
                         // ONE scroll area, wrapping the whole body.
                         //
                         // Without it everything past the window's bottom edge
@@ -23771,6 +24199,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                 });
                             });
                     });
+                if minimize {
+                    self.dock.minimize(&dock_key);
+                }
                 if let Some(tr) = open_prompt {
                     pending = Some(PendingTransition::new(&tr));
                 }
@@ -24078,7 +24509,12 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             if let Some(pos) = self
                 .jira_tickets
                 .iter()
-                .position(|w| egui::Id::new(("jira_ticket", w.key.as_str())) == top.id)
+                .position(|w| {
+                    egui::Id::new(("jira_ticket", w.key.as_str())) == top.id
+                        // egui keeps a hidden window's layer: a minimized
+                        // ticket must not be the one Escape closes.
+                        && !self.dock.is_minimized(&format!("jira_ticket:{}", w.key))
+                })
             {
                 let win = self.jira_tickets.remove(pos);
                 self.stash_jira_draft(win);
@@ -24087,7 +24523,10 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             if let Some(pos) = self
                 .alert_windows
                 .iter()
-                .position(|w| egui::Id::new(("alert_detail", w.id.as_str())) == top.id)
+                .position(|w| {
+                    egui::Id::new(("alert_detail", w.id.as_str())) == top.id
+                        && !self.dock.is_minimized(&format!("alert:{}", w.id))
+                })
             {
                 self.alert_windows.remove(pos);
             }
@@ -24150,6 +24589,12 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     _ => format!("Alert #{}", if tiny_id.is_empty() { "?" } else { &tiny_id }),
                 };
                 let mut open = true;
+                // Minimized: keep the state, draw nothing.
+                let dock_key = format!("alert:{id}");
+                if !self.dock.begin(&dock_key, &title) {
+                    continue;
+                }
+                let mut minimize = false;
                 egui::Window::new(title)
                     // Identity is the alert id, not the title: the title
                     // gains the message once the fetch lands.
@@ -24159,6 +24604,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     .resizable(true)
                     .default_size([640.0, 560.0])
                     .show(ctx, |ui| {
+                        minimize |= minimize_row(ui);
                         // One scroll area around the whole body, and nothing
                         // inside it sets a fixed height — see the note on the
                         // ticket window, which cost a layout bug.
@@ -24432,6 +24878,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                 }
                             });
                     });
+                if minimize {
+                    self.dock.minimize(&dock_key);
+                }
                 if !open {
                     closed.push(id);
                 }
@@ -24508,12 +24957,20 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 self.alert_action_status = Some(latest);
             }
 
+            // Minimized: keep the state, draw nothing.
+            let dock_key = "alerts".to_string();
+            if !self.dock.begin(&dock_key, "On-Call Alerts") {
+                return;
+            }
+            let mut minimize = false;
             egui::Window::new("On-Call Alerts")
+                .id(egui::Id::new(dock_key.as_str()))
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(true)
                 .default_size([980.0, 460.0])
                 .show(ctx, |ui| {
+                    minimize |= minimize_row(ui);
                     let win = self.alerts_window.as_ref().expect("checked above");
                     let loading = win.loading;
                     let error = win.error.clone();
@@ -24892,6 +25349,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                 });
                         });
                 });
+            if minimize {
+                self.dock.minimize(&dock_key);
+            }
 
             if let Some((id, tiny)) = open_alert {
                 self.open_alert_window(ctx, &id, &tiny);
@@ -24908,8 +25368,10 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 self.start_ack_all(vec![id]);
             }
             if open_custom_alert_form && self.custom_alerts_enabled {
-                self.custom_alert_note = None;
-                self.custom_alert_form = Some(ec2_manager::custom_alerts::AlertForm::new_blank());
+                if !self.reveal_if_minimized("custom_alert") {
+                    self.custom_alert_note = None;
+                    self.custom_alert_form = Some(ec2_manager::custom_alerts::AlertForm::new_blank());
+                }
             }
             // The row menu and the Alert ID box feed the same two paths. The
             // box wins if somehow both fired in one frame, which it cannot,
@@ -25057,6 +25519,12 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             let mut delete: Option<String> = None;
             let mut close = false;
 
+            // Minimized: keep the state, draw nothing.
+            let dock_key = "custom_alert".to_string();
+            if !self.dock.begin(&dock_key, "Add/Update alert") {
+                return;
+            }
+            let mut minimize = false;
             egui::Window::new("Add/Update alert")
                 .id(egui::Id::new("custom_alert_dialog"))
                 .open(&mut open)
@@ -25064,6 +25532,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 .resizable(false)
                 .default_width(460.0)
                 .show(ctx, |ui| {
+                    minimize |= minimize_row(ui);
                     ui.horizontal(|ui| {
                         let mut mode = form.mode;
                         ui.radio_value(&mut mode, FormMode::New, "New alert");
@@ -25202,6 +25671,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         ui.weak(note);
                     }
                 });
+            if minimize {
+                self.dock.minimize(&dock_key);
+            }
 
             // Escape closes it, but only when it is the topmost window: Escape
             // with another window on top must not reach past it.
@@ -25339,6 +25811,8 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
 
         /// Open the script modal — `Some(index)` to edit, `None` to add.
         fn open_script_editor(&mut self, index: Option<usize>) {
+            // Minimized: bring it back, then replace it with this request.
+            let _ = self.reveal_if_minimized("script_editor");
             let existing = index.and_then(|i| self.config.personal_scripts.get(i)).cloned();
             self.script_editor = Some(ScriptEditor {
                 index,
@@ -25496,7 +25970,15 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             let mut do_save = false;
             let mut do_cancel = false;
 
+            // Minimized: keep the state, draw nothing.
+            let dock_key = "script_editor".to_string();
+            if !self.dock.begin(&dock_key, title) {
+                self.script_editor = Some(dlg);
+                return;
+            }
+            let mut minimize = false;
             egui::Window::new(title)
+                .id(egui::Id::new(dock_key.as_str()))
                 .collapsible(false)
                 .resizable(true)
                 .default_width(560.0)
@@ -25504,6 +25986,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 .pivot(egui::Align2::CENTER_CENTER)
                 .default_pos(ctx.content_rect().center())
                 .show(ctx, |ui| {
+                    minimize |= minimize_row(ui);
                     ui.horizontal(|ui| {
                         ui.label("Name:");
                         ui.add(
@@ -25586,6 +26069,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         }
                     });
                 });
+            if minimize {
+                self.dock.minimize(&dock_key);
+            }
 
             if do_cancel || !window_open {
                 return;
@@ -25765,6 +26251,15 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             let Some(mut dlg) = self.create_user_dialog.take() else {
                 return;
             };
+            // Minimized: keep the state, draw nothing. One key per mode so a
+            // chip says which of Create / Restore / Delete it is. The dialog
+            // closes itself on Run, so there is no result to flash.
+            let dock_key = format!("cnu:{}", dlg.mode.title());
+            if !self.dock.begin(&dock_key, dlg.mode.title()) {
+                self.create_user_dialog = Some(dlg);
+                return;
+            }
+            let mut minimize = false;
             // Environment rows across every account, and the running instances
             // belonging to the selected one.
             let environments = self.script_environments();
@@ -25802,12 +26297,14 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
 
             let title = dlg.mode.title();
             egui::Window::new(title)
+                .id(egui::Id::new(dock_key.as_str()))
                 .collapsible(false)
                 .resizable(false)
                 .open(&mut window_open)
                 .pivot(egui::Align2::CENTER_CENTER)
                 .default_pos(ctx.content_rect().center())
                 .show(ctx, |ui| {
+                    minimize |= minimize_row(ui);
                     egui::Grid::new("cnu_grid")
                         .num_columns(2)
                         .spacing([10.0, 8.0])
@@ -26035,6 +26532,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     });
                 });
 
+            if minimize {
+                self.dock.minimize(&dock_key);
+            }
             if do_cancel || !window_open {
                 self.create_user_dialog = None;
                 return;
@@ -26546,6 +27046,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         /// other Scripts dialogs are: the default environment and whatever
         /// bastion pair is cached for it.
         fn open_user_sync_dialog(&mut self) {
+            if self.reveal_if_minimized("user_sync") {
+                return;
+            }
             let (env, env_name) = self.default_script_environment();
             let mut primary_id = String::new();
             let mut primary_query = String::new();
@@ -26571,6 +27074,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         }
 
         fn open_vault_iam_dialog(&mut self, delete: bool) {
+            if self.reveal_if_minimized(if delete { "vault_iam:delete" } else { "vault_iam:access" }) {
+                return;
+            }
             let (env, env_name) = self.default_script_environment();
             let mut primary_id = String::new();
             let mut primary_query = String::new();
@@ -26616,6 +27122,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
 
         /// Open "Scripts → Vault Health Check" on the default environment.
         fn open_vault_health_dialog(&mut self) {
+            if self.reveal_if_minimized("vault_health") {
+                return;
+            }
             let (env, env_name) = self.default_script_environment();
             let mut dlg = VaultHealthDialog {
                 env_profile_id: env,
@@ -26704,13 +27213,21 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 .collect();
             let mut open = true;
             let mut close = false;
+            // Minimized: keep the state, draw nothing.
+            let dock_key = "vault_inventory".to_string();
+            if !self.dock.begin(&dock_key, "Vault Instances") {
+                return;
+            }
+            let mut minimize = false;
             egui::Window::new("Vault Instances")
+                .id(egui::Id::new(dock_key.as_str()))
                 .collapsible(false)
                 .resizable(true)
                 .open(&mut open)
                 .pivot(egui::Align2::CENTER_CENTER)
                 .default_pos(ctx.content_rect().center())
                 .show(ctx, |ui| {
+                    minimize |= minimize_row(ui);
                     if rows.is_empty() {
                         ui.label("No instances tagged ApplicationName=vault in the loaded inventory.");
                     } else {
@@ -26749,6 +27266,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         close = true;
                     }
                 });
+            if minimize {
+                self.dock.minimize(&dock_key);
+            }
             if !open || close {
                 self.vault_inventory_open = false;
             }
@@ -26767,6 +27287,12 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             // Re-checked every frame: the entry is hidden off the allow-list,
             // and so is anything that would reach this dialog another way.
             if !self.vault_health_enabled {
+                return;
+            }
+            // Minimized: keep the dialog's state, draw nothing. A closed gate
+            // returns above, before `begin`, so its chip is swept.
+            if !self.dock.begin("vault_health", "Scripts \u{2014} Vault Health Check") {
+                self.vault_health_dialog = Some(dlg);
                 return;
             }
             let environments: Vec<ScriptEnv> = self.script_environments();
@@ -26799,14 +27325,17 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             let mut do_run = false;
             let mut do_cancel = false;
             let mut env_changed = false;
+            let mut minimize = false;
 
             egui::Window::new("Scripts — Vault Health Check")
+                .id(egui::Id::new("vault_health"))
                 .collapsible(false)
                 .resizable(false)
                 .open(&mut window_open)
                 .pivot(egui::Align2::CENTER_CENTER)
                 .default_pos(ctx.content_rect().center())
                 .show(ctx, |ui| {
+                    minimize |= minimize_row(ui);
                     egui::Grid::new("vault_health_grid")
                         .num_columns(2)
                         .spacing([10.0, 8.0])
@@ -26917,6 +27446,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     });
                 });
 
+            if minimize {
+                self.dock.minimize("vault_health");
+            }
             if do_cancel || !window_open {
                 self.vault_health_dialog = None;
                 return;
@@ -26969,6 +27501,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         /// Open "Scripts -> Disk Utilization Check". Priming the accounts'
         /// inventories is what makes their instances findable by id or name.
         fn open_disk_script_dialog(&mut self) {
+            if self.reveal_if_minimized("disk_util") {
+                return;
+            }
             if !self.disk_script_enabled {
                 return;
             }
@@ -27035,6 +27570,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 dlg.error = Some(warn);
                 return;
             }
+            // Only once every refusal above has passed: a refused start must
+            // not leave the chip pulsing "running" for ever.
+            self.dock.set_running("disk_util");
             let (tx, rx) = mpsc::channel();
             dlg.rx = Some(rx);
             dlg.error = None;
@@ -27151,8 +27689,10 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                         .or_insert_with(|| ec2_manager::disk_grow::SCRIPT_DEFAULT_ADD_GIB.to_string());
                                 }
                                 dlg.check = Some(c);
+                                self.dock.report("disk_util", DockStatus::Good, "Check finished");
                             }
                             Err(e) => {
+                                self.dock.report("disk_util", DockStatus::Bad, &e);
                                 dlg.check = None;
                                 self.log_disk_grow(LogLevel::Error, format!("disk script: check failed: {e}"));
                                 dlg.error = Some(e);
@@ -27166,15 +27706,24 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     }
                     DiskScriptEvent::Upgraded { volume_id, result } => match result {
                         Ok(block) => {
+                            self.dock.report("disk_util", DockStatus::Good, &format!("{volume_id} upgraded"));
                             self.log_disk_grow(LogLevel::Warn, format!("disk script: {volume_id} upgraded"));
                             dlg.report.push_str(&format!("DONE  {block}\n"));
                         }
                         Err(e) => {
+                            self.dock.report("disk_util", DockStatus::Bad, &format!("{volume_id} failed: {e}"));
                             self.log_disk_grow(LogLevel::Error, format!("disk script: {volume_id} FAILED: {e}"));
                             dlg.report.push_str(&format!("FAILED  {volume_id}: {e}\n"));
                         }
                     },
                 }
+            }
+
+            // Minimized: results above were already applied, so a hidden
+            // dialog still learns its outcome; draw nothing and keep state.
+            if !self.dock.begin("disk_util", "Scripts \u{2014} Disk Utilization Check") {
+                self.disk_script_dialog = Some(dlg);
+                return;
             }
 
             let env_filter = (!dlg.env_profile_id.is_empty())
@@ -27206,8 +27755,10 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             let mut upgrade: Option<(ec2_manager::disk_grow::ScriptRow, u64)> = None;
             let amber = egui::Color32::from_rgb(220, 150, 60);
             let red = egui::Color32::from_rgb(220, 80, 80);
+            let mut minimize = false;
 
             egui::Window::new("Scripts — Disk Utilization Check")
+                .id(egui::Id::new("disk_util"))
                 .collapsible(false)
                 .resizable(true)
                 .open(&mut window_open)
@@ -27215,6 +27766,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 .default_pos(ctx.content_rect().center())
                 .default_width(660.0)
                 .show(ctx, |ui| {
+                    minimize |= minimize_row(ui);
                     let idle = dlg.busy.is_none();
                     ui.add_enabled_ui(idle, |ui| {
                         egui::Grid::new("disk_script_grid")
@@ -27428,6 +27980,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     }
                 });
 
+            if minimize {
+                self.dock.minimize("disk_util");
+            }
             if !window_open {
                 self.disk_script_dialog = None;
                 return;
@@ -27452,6 +28007,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         /// Open "Scripts -> On-Call -> Agent Remediation". Priming the
         /// accounts' inventories is what makes their instances findable.
         fn open_agent_rem_dialog(&mut self) {
+            if self.reveal_if_minimized("agent_rem:fix") {
+                return;
+            }
             if !self.agent_remediation_enabled {
                 return;
             }
@@ -27462,6 +28020,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         /// Open "Scripts -> On-Call -> Ansible Deploy": the Ansible half of
         /// that dialog around a playbook name typed in. Same gate.
         fn open_ansible_deploy_dialog(&mut self) {
+            if self.reveal_if_minimized("agent_rem:ansible") {
+                return;
+            }
             if !self.agent_remediation_enabled {
                 return;
             }
@@ -27499,6 +28060,12 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                 .filter(|r| matches!(r.state, AgentRemState::Succeeded(_)))
                                 .count();
                             let total = d.results.len();
+                            let key = agent_rem_dock_key(d.ansible_only);
+                            self.dock.report(
+                                &key,
+                                if ok == total { DockStatus::Good } else { DockStatus::Bad },
+                                &format!("{ok} of {total} item(s) succeeded"),
+                            );
                             self.log_agent_remediation(
                                 if ok == total { LogLevel::Warn } else { LogLevel::Error },
                                 format!("run {run_id} finished: {ok} of {total} item(s) succeeded"),
@@ -27528,6 +28095,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             let cfg = self.agent_remediation_cfg.clone();
             dlg.run_id = run_id;
             dlg.error = None;
+            self.dock.set_running(&agent_rem_dock_key(dlg.ansible_only));
             // The confirmation stays ticked while the run is in progress and
             // is spent when it ends (see render_agent_rem_dialog).
             dlg.results.clear();
@@ -27603,6 +28171,15 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             }
             if let Some(plan) = node {
                 self.start_agent_rem_node_run(dlg, run_id, plan);
+            }
+            // Every host refused (and no node run): nothing is running, so
+            // nothing will ever send a result to clear the chip.
+            if !dlg.busy() {
+                self.dock.report(
+                    &agent_rem_dock_key(dlg.ansible_only),
+                    DockStatus::Bad,
+                    "nothing was started",
+                );
             }
         }
 
@@ -27719,7 +28296,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 .iter()
                 .map(|(r, nonce)| {
                     let (key, name) = agent_rem_playbook_row(&r.playbook);
-                    AgentRemNodeJob { key, name, nonce: nonce.clone(), done: false }
+                    AgentRemNodeJob { key, name, nonce: nonce.clone(), done: false, started: false }
                 })
                 .collect();
             self.agent_rem_node_run = Some(AgentRemNodeRun {
@@ -27735,6 +28312,10 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 bastion_label: plan.bastion_label.clone(),
                 check: first.check,
                 seen: false,
+                sent_at: None,
+                prev_done_at: None,
+                last_hash: 0,
+                last_output_at: Instant::now(),
             });
             for (key, label) in rows {
                 dlg.results.push(AgentRemResult {
@@ -27796,6 +28377,69 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             if let Some(r) = self.agent_rem_node_run.as_mut() {
                 r.seen = true;
             }
+            // Track what the terminal is doing across polls: when its text last
+            // changed, and which playbooks have been seen to start.
+            let text_hash = {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                std::hash::Hash::hash(&text, &mut h);
+                std::hash::Hasher::finish(&h)
+            };
+            if let Some(r) = self.agent_rem_node_run.as_mut() {
+                if r.last_hash != text_hash {
+                    r.last_hash = text_hash;
+                    r.last_output_at = Instant::now();
+                }
+                for j in r.jobs.iter_mut().filter(|j| !j.done) {
+                    if ad::output_after_start(&text, &j.nonce).is_some() {
+                        j.started = true;
+                    }
+                }
+            }
+            // A run that has stopped making progress ends here rather than
+            // ticking to the one-hour cap: the playbook never started (the
+            // terminal was disturbed after login) or it went silent.
+            let stuck = self.agent_rem_node_run.as_ref().and_then(|r| {
+                let job = r.jobs.iter().find(|j| !j.done)?;
+                let ready_from = match (r.sent_at, r.prev_done_at) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (Some(a), None) => Some(a),
+                    _ => None,
+                };
+                ad::stuck_reason(&ad::JobProgress {
+                    started: job.started,
+                    since_ready: ready_from.map(|t| t.elapsed()),
+                    since_run_start: r.started.elapsed(),
+                    since_output: r.last_output_at.elapsed(),
+                })
+            });
+            if let Some(stuck) = stuck {
+                let why = stuck.message().to_string();
+                self.log_agent_remediation(LogLevel::Error, format!("run gave up: {why}"));
+                if matches!(stuck, ad::Stuck::NeverStarted(_)) {
+                    // Nothing legitimate is running: flush what is still
+                    // queued as input and drop the vault password from that
+                    // shell. Never done for a started run (it would kill it).
+                    if let Some(session) = self.pty_sessions.get(&tab_id) {
+                        if let Ok(mut w) = session.writer.lock() {
+                            let _ = w
+                                .write_all(&ad::cancel_unstarted_bytes())
+                                .and_then(|()| w.flush());
+                        }
+                    }
+                    self.log_agent_remediation(
+                        LogLevel::Warn,
+                        "cancelled the commands still queued in the bastion tab",
+                    );
+                }
+                for (i, _, _) in &pending {
+                    self.finish_agent_rem_node_job(
+                        *i,
+                        ad::DeployVerdict::Unconfirmed(why.clone()),
+                        text.clone(),
+                    );
+                }
+                return;
+            }
             let timed_out = started.elapsed() > AGENT_REM_NODE_CAP;
             for (i, nonce, key) in pending {
                 if ad::done_rc(&text, &nonce).is_some() {
@@ -27850,6 +28494,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             }
             job.done = true;
             let (key, nonce, name) = (job.key, job.nonce.clone(), job.name.to_ascii_lowercase());
+            run.prev_done_at = Some(Instant::now());
             let (run_id, check, bastion_label, secrets_owned) =
                 (run.run_id, run.check, run.bastion_label.clone(), run.secrets.clone());
             if run.jobs.iter().all(|j| j.done) {
@@ -27924,6 +28569,19 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             if !self.agent_remediation_enabled {
                 return;
             }
+            // Minimized: keep the state, draw nothing. Results are applied by
+            // `handle_agent_rem_event`, which does not depend on this drawing.
+            let dock_key = agent_rem_dock_key(dlg.ansible_only);
+            let dock_title = if dlg.ansible_only {
+                "Scripts \u{2014} Ansible Deploy"
+            } else {
+                "Scripts \u{2014} Fix Missing Agent Info"
+            };
+            if !self.dock.begin(&dock_key, dock_title) {
+                self.agent_rem_dialog = Some(dlg);
+                return;
+            }
+            let mut minimize = false;
             let environments: Vec<ScriptEnv> = self.script_environments();
             let all = self.disk_script_candidates();
             let busy = dlg.busy();
@@ -28272,6 +28930,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 "Scripts — Fix Missing Agent Info"
             };
             egui::Window::new(title)
+                .id(egui::Id::new(dock_key.as_str()))
                 .collapsible(false)
                 .resizable(true)
                 .open(&mut window_open)
@@ -28284,6 +28943,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 .max_width((ctx.content_rect().width() - 40.0).max(400.0))
                 .max_height((ctx.content_rect().height() - 40.0).max(300.0))
                 .show(ctx, |ui| {
+                    minimize |= minimize_row(ui);
                     ui.label(if dlg.ansible_only {
                         "Run a playbook from the CatalystDevOps ansible directory on the hosts below, from a bastion."
                     } else {
@@ -28719,6 +29379,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     }
                 });
 
+            if minimize {
+                self.dock.minimize(&dock_key);
+            }
             if !window_open {
                 // A run in flight carries on and keeps logging.
                 self.agent_rem_dialog = None;
@@ -29053,6 +29716,22 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     }
                 }
 
+                match &outcome {
+                    UserSyncOutcome::Scanned { summary, .. } => {
+                        self.dock.report("user_sync", DockStatus::Good, summary);
+                    }
+                    UserSyncOutcome::Applied { added, .. } => {
+                        self.dock.report(
+                            "user_sync",
+                            DockStatus::Good,
+                            &format!("Repaired {added} account(s)"),
+                        );
+                    }
+                    UserSyncOutcome::Failed(msg) => {
+                        self.dock.report("user_sync", DockStatus::Bad, msg);
+                    }
+                }
+
                 let Some(dlg) = self.user_sync_dialog.as_mut() else {
                     continue;
                 };
@@ -29111,6 +29790,12 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             let Some(mut dlg) = self.user_sync_dialog.take() else {
                 return;
             };
+            // Minimized: keep the state, draw nothing. Outcomes are applied
+            // by `poll_user_sync`, which does not depend on this being drawn.
+            if !self.dock.begin("user_sync", "Scripts \u{2014} Bastion User Sync") {
+                self.user_sync_dialog = Some(dlg);
+                return;
+            }
             let environments = self.script_environments();
             let instances = self.env_instances(&dlg.env_profile_id, &dlg.env_name);
             let primary_filter = self.primary_bastion_filter.clone();
@@ -29126,6 +29811,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             let mut do_apply = false;
             let mut do_cancel = false;
             let mut env_changed = false;
+            let mut minimize = false;
 
             let adds = dlg
                 .rows
@@ -29134,12 +29820,14 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 .count();
 
             egui::Window::new("Scripts — Bastion User Sync")
+                .id(egui::Id::new("user_sync"))
                 .collapsible(false)
                 .resizable(true)
                 .open(&mut window_open)
                 .pivot(egui::Align2::CENTER_CENTER)
                 .default_pos(ctx.content_rect().center())
                 .show(ctx, |ui| {
+                    minimize |= minimize_row(ui);
                     egui::Grid::new("user_sync_grid")
                         .num_columns(2)
                         .spacing([10.0, 8.0])
@@ -29295,6 +29983,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     }
                 });
 
+            if minimize {
+                self.dock.minimize("user_sync");
+            }
             if do_cancel || !window_open {
                 self.user_sync_dialog = None;
                 return;
@@ -29321,6 +30012,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             if do_scan || do_apply {
                 dlg.busy = true;
                 dlg.error = None;
+                self.dock.set_running("user_sync");
             }
             let rows = dlg.rows.clone();
             self.user_sync_dialog = Some(dlg);
@@ -29353,6 +30045,18 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             let Some(mut dlg) = self.vault_iam_dialog.take() else {
                 return;
             };
+            // Minimized: keep the state, draw nothing. Closes itself on Run.
+            let dock_key = format!("vault_iam:{}", if dlg.delete { "delete" } else { "access" });
+            let dock_title = if dlg.delete {
+                "Scripts \u{2014} Vault IAM Delete"
+            } else {
+                "Scripts \u{2014} Vault IAM Access"
+            };
+            if !self.dock.begin(&dock_key, dock_title) {
+                self.vault_iam_dialog = Some(dlg);
+                return;
+            }
+            let mut minimize = false;
             // Vault IAM has a second gate beyond `vault_iam.allowed_users`:
             // the environment must actually have a Vault to talk to.
             // `env_has_vault` is thin over `vault_addr_for`'s own resolver
@@ -29401,12 +30105,14 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 "Scripts — Vault IAM Access"
             };
             egui::Window::new(title)
+                .id(egui::Id::new(dock_key.as_str()))
                 .collapsible(false)
                 .resizable(false)
                 .open(&mut window_open)
                 .pivot(egui::Align2::CENTER_CENTER)
                 .default_pos(ctx.content_rect().center())
                 .show(ctx, |ui| {
+                    minimize |= minimize_row(ui);
                     egui::Grid::new("vault_iam_grid")
                         .num_columns(2)
                         .spacing([10.0, 8.0])
@@ -29656,6 +30362,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     });
                 });
 
+            if minimize {
+                self.dock.minimize(&dock_key);
+            }
             if do_cancel || !window_open {
                 self.vault_iam_dialog = None;
                 return;
@@ -30790,6 +31499,11 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     .map(|s| s.parser.screen().contents());
                 self.finish_vault_iam_run(tab_id, output.as_deref());
                 self.mark_vault_health_tab_done(tab_id);
+                // Everything the Ansible run needs has now been typed: from
+                // here the playbook must start promptly (see `stuck_reason`).
+                if let Some(r) = self.agent_rem_node_run.as_mut().filter(|r| r.tab_id == tab_id) {
+                    r.sent_at.get_or_insert_with(Instant::now);
+                }
                 if let Some(run) = self.create_user_run.as_mut() {
                     if tab_id == run.primary_tab {
                         run.primary_done = true;
@@ -31255,145 +31969,25 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 return;
             }
 
-            /// Send each command, waiting for the remote shell prompt to
-            /// redraw before the next (falling back to a timeout so a
-            /// missed prompt-redraw never wedges the run).
-            #[allow(clippy::too_many_arguments)]
-            fn run_script_worker(
-                writer: Arc<Mutex<Box<dyn Write + Send>>>,
-                prompt_ready: Arc<(Mutex<u64>, Condvar)>,
-                steps: Vec<String>,
-                wait_for_login: bool,
-                done_tx: Sender<u64>,
-                tab_id: u64,
-                log_tx: Sender<String>,
-                label: String,
-            ) {
-                const LOGIN_WAIT: Duration = Duration::from_secs(45);
-                // Quick commands (assignments, cd, groupadd, useradd) return
-                // instantly when their prompt-bump fires; the timeout only
-                // bites when a bump is missed (echo + new prompt arrived in
-                // one frame), so keep it short. The create script does
-                // 4096-bit keygen (slow); delete is quicker.
-                const STEP_WAIT: Duration = Duration::from_secs(6);
-                const CREATE_WAIT: Duration = Duration::from_secs(30);
-                const DELETE_WAIT: Duration = Duration::from_secs(15);
-                const SETTLE: Duration = Duration::from_millis(150);
-                // The prep sequence is several local commands (exec bash,
-                // PS1, vim, ssh-config, clear); give it time to run through
-                // before the prompt-wait so we don't send the next step into
-                // the middle of it.
-                const PREP_SETTLE: Duration = Duration::from_millis(800);
-
-                let snapshot = || {
-                    let (lock, _) = &*prompt_ready;
-                    lock.lock().map(|g| *g).unwrap_or(0)
-                };
-                // Returns true if it timed out (prompt bump missed).
-                let wait_advance = |pre: u64, timeout: Duration| -> bool {
-                    let (lock, cvar) = &*prompt_ready;
-                    match lock.lock() {
-                        Ok(guard) => match cvar
-                            .wait_timeout_while(guard, timeout, |c| *c == pre)
-                        {
-                            Ok((_g, res)) => res.timed_out(),
-                            Err(_) => true,
-                        },
-                        Err(_) => true,
-                    }
-                };
-
-                if wait_for_login {
-                    let pre = snapshot();
-                    let t = Instant::now();
-                    let to = wait_advance(pre, LOGIN_WAIT);
-                    let _ = log_tx.send(format!(
-                        "[{label}] login wait {}ms{}",
-                        t.elapsed().as_millis(),
-                        if to { " (timeout)" } else { "" }
-                    ));
-                    std::thread::sleep(SETTLE);
-                }
-
-                let total = steps.len();
-                for (i, step) in steps.into_iter().enumerate() {
-                    let pre = snapshot();
-                    let is_prep = step == PREP_STEP_SENTINEL;
-                    let step_wait = if step.starts_with("bash /root/create_new_user.sh") {
-                        CREATE_WAIT
-                    } else if step.starts_with("bash /root/delete_user.sh") {
-                        DELETE_WAIT
-                    } else if step.contains(SECONDARY_MIRROR_MARK) {
-                        // Secondary EFS-home wait + mirror (retries up to ~24s).
-                        Duration::from_secs(40)
-                    } else {
-                        STEP_WAIT
-                    };
-                    let shown = if is_prep {
-                        "prep terminal".to_string()
-                    } else {
-                        truncate(&step, 70)
-                    };
-                    let _ = log_tx.send(format!(
-                        "[{label}] step {}/{} -> {shown}",
-                        i + 1,
-                        total
-                    ));
-                    {
-                        let Ok(mut w) = writer.lock() else {
-                            return;
-                        };
-                        let ok = if is_prep {
-                            // Send the prep-terminal sequence (it already
-                            // ends in CR); no extra command line.
-                            // No git exports: the built-in user scripts run as
-                            // root and don't touch git.
-                            w.write_all(&prep_terminal_command(None)).is_ok()
-                        } else {
-                            let mut line = step.into_bytes();
-                            line.push(b'\r');
-                            w.write_all(&line).is_ok()
-                        };
-                        if !ok {
-                            return;
-                        }
-                        let _ = w.flush();
-                    }
-                    if is_prep {
-                        // Let the whole prep sequence run, then wait for the
-                        // final prompt redraw before continuing.
-                        std::thread::sleep(PREP_SETTLE);
-                    }
-                    let t = Instant::now();
-                    let timed_out = wait_advance(pre, step_wait);
-                    let _ = log_tx.send(format!(
-                        "[{label}] step {}/{} done in {}ms{}",
-                        i + 1,
-                        total,
-                        t.elapsed().as_millis(),
-                        if timed_out {
-                            " (TIMEOUT — prompt bump missed)"
-                        } else {
-                            ""
-                        }
-                    ));
-                    std::thread::sleep(SETTLE);
-                }
-                // Signal that this tab's steps are all done (used to trigger
-                // post-create SSH verification once both bastions finish).
-                let _ = done_tx.send(tab_id);
-            }
-
             let mut spawned_idx: Vec<usize> = Vec::new();
             let mut logs: Vec<String> = Vec::new();
             for (idx, run) in self.pending_script_runs.iter().enumerate() {
                 if run.spawned {
                     continue;
                 }
-                if let Some(session) = self.pty_sessions.get(&run.tab_id) {
+                if let Some(session) = self.pty_sessions.get_mut(&run.tab_id) {
                     let writer = Arc::clone(&session.writer);
                     let prompt_ready = Arc::clone(&session.prompt_ready);
+                    let prep = Arc::clone(&session.prep);
                     let steps = run.steps.clone();
+                    // The script now owns the prep. The automatic one must not
+                    // start in the middle of it (it fires on the first sight
+                    // of `root` / `ec2-user`, which can be at any step). A run
+                    // with no prep step of its own, on a session nobody has
+                    // prepped, preps it first.
+                    let needs_prep = !session.ps1_auto_sent
+                        && !steps.iter().any(|s| s == PREP_STEP_SENTINEL);
+                    session.ps1_auto_sent = true;
                     let wait_for_login = run.wait_for_login;
                     let done_tx = self.script_done_tx.clone();
                     let log_tx = self.script_log_tx.clone();
@@ -31408,8 +32002,11 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         run_script_worker(
                             writer,
                             prompt_ready,
+                            prep,
                             steps,
                             wait_for_login,
+                            needs_prep,
+                            SCRIPT_PREP_WAIT,
                             done_tx,
                             tab_id,
                             log_tx,
@@ -32303,6 +32900,11 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                 ScriptState::Failed,
                             )
                         };
+                        self.dock.report(
+                            "asg_protection",
+                            if matches!(state, ScriptState::Ok) { DockStatus::Good } else { DockStatus::Bad },
+                            &text,
+                        );
                         self.asg_capacity_status = Some(AsgCapacityStatus {
                             name: "Instance protection".to_string(),
                             text,
@@ -32872,6 +33474,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     }
                     // Respond to Device Status Report queries.
                     respond_to_terminal_queries(session, &bytes);
+                    // Watch for the end-of-prep marker: it is what tells a
+                    // script that the prep terminal has really finished.
+                    session.prep.feed(&bytes);
                     // Auto-send PREP_TERMINAL_COMMAND in two cases:
                     //   1. Initial: first time we see a shell prompt
                     //      anywhere on the screen (loose match — works for
@@ -32971,7 +33576,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         session.pending_reprep = false;
                         session.last_prepped_prompt = cursor_trimmed;
                         let (rows, cols) = session.last_size.unwrap_or((24, 120));
-                        let prep = prep_terminal_command_for_size(
+                        let mut prep = prep_terminal_command_for_size(
                             rows,
                             cols,
                             git_cred.as_ref().map(|(u, p, h)| GitCredential {
@@ -32980,6 +33585,10 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                 host: h,
                             }),
                         );
+                        // Armed so a script that starts at this very moment
+                        // waits for this prep instead of typing into it.
+                        let nonce = session.prep.arm();
+                        prep.extend_from_slice(&ec2_manager::prep_gate::PrepGate::marker_command(&nonce));
                         if let Ok(mut stdin) = session.writer.lock() {
                             let _ = stdin.write_all(&prep)
                                 .and_then(|()| stdin.flush());
@@ -35217,6 +35826,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 if dlg.scripts_env.key() == started {
                     dlg.running = true;
                     dlg.notice = None;
+                    self.dock.set_running("cassandra_cert");
                 }
             }
             let account_id = match &job {
@@ -35293,6 +35903,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         /// Open "Scripts -> Cassandra Cert" on the default environment (the
         /// selected account's first), like every other Scripts dialog.
         fn open_cassandra_dialog(&mut self) {
+            if self.reveal_if_minimized("cassandra_cert") {
+                return;
+            }
             if !self.cassandra_cert_enabled {
                 return;
             }
@@ -35371,6 +35984,13 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             let Some(mut dlg) = self.cassandra_dialog.take() else {
                 return;
             };
+            // Minimized: keep the state, draw nothing. Job events are applied
+            // by `handle_cassandra_event`, which does not depend on this.
+            if !self.dock.begin("cassandra_cert", "Scripts - Cassandra Cert") {
+                self.cassandra_dialog = Some(dlg);
+                return;
+            }
+            let mut minimize = false;
             // Every account is offered (no Vault-style filter); the Exclude
             // Env filter is applied inside `script_environments`.
             dlg.envs = self.cassandra_environments();
@@ -35414,6 +36034,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             let mut env_changed = false;
             let mut action: Option<CassandraAction> = None;
             egui::Window::new("Scripts - Cassandra Cert")
+                .id(egui::Id::new("cassandra_cert"))
                 .collapsible(false)
                 .resizable(true)
                 .open(&mut window_open)
@@ -35421,6 +36042,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 .pivot(egui::Align2::CENTER_CENTER)
                 .default_pos(ctx.content_rect().center())
                 .show(ctx, |ui| {
+                    minimize |= minimize_row(ui);
                     egui::Grid::new("cassandra_cert_grid")
                         .num_columns(2)
                         .spacing([10.0, 8.0])
@@ -36279,6 +36901,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         });
                 });
 
+            if minimize {
+                self.dock.minimize("cassandra_cert");
+            }
             if env_changed {
                 self.cassandra_dialog = Some(dlg);
                 self.cassandra_reload_nodes();
@@ -36330,6 +36955,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                             }
                         }
                         self.cassandra_inflight = None;
+                        // The forgotten job will never report; do not leave
+                        // its chip pulsing.
+                        self.dock.clear_running("cassandra_cert");
                         self.cassandra_pending_run = None;
                         self.cassandra_pending_schedule = None;
                         self.cassandra_schedule_undo = None;
@@ -36815,6 +37443,12 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     return;
                 }
             }
+            // Minimized: keep the form as typed, draw nothing.
+            if !self.dock.begin("cassandra_schedule", "Schedule restart") {
+                self.cassandra_schedule_dialog = Some(sd);
+                return;
+            }
+            let mut minimize = false;
             let red = egui::Color32::from_rgb(220, 80, 80);
             let busy = self.cassandra_inflight.is_some();
             let mut window_open = true;
@@ -36830,6 +37464,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 .pivot(egui::Align2::CENTER_CENTER)
                 .default_pos(ctx.content_rect().center())
                 .show(ctx, |ui| {
+                    minimize |= minimize_row(ui);
                     ui.label(format!("Environment: {}", sd.env_key.1.to_uppercase()));
                     egui::Grid::new("cassandra_schedule_grid")
                         .num_columns(2)
@@ -36874,6 +37509,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         }
                     });
                 });
+            if minimize {
+                self.dock.minimize("cassandra_schedule");
+            }
             if !window_open || dismiss {
                 return;
             }
@@ -37024,6 +37662,13 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             };
             let dialog_key = self.cassandra_dialog.as_ref().map(|d| d.scripts_env.key());
             let applies = cassandra_event_applies(dialog_key.as_ref(), Some(&owner));
+            // Past the stale branch above: only an accepted event flashes the
+            // chip, and only for the dialog on the job's own environment.
+            if applies {
+                if let Some((status, detail)) = cassandra_event_verdict(&event) {
+                    self.dock.report("cassandra_cert", status, &detail);
+                }
+            }
             // The job that blocked a refused start has ended: its "still
             // running" notice no longer holds, on whichever environment.
             if self.cassandra_inflight.is_none() {
@@ -39874,6 +40519,8 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         /// details page was showing: its account is ticked, its name is the
         /// filter and it is ticked, so the common case is one click to confirm.
         fn open_asg_protection_dialog(&mut self, preset: Option<&AutoScalingGroup>) {
+            // Minimized: bring it back, then replace it with this request.
+            let _ = self.reveal_if_minimized("asg_protection");
             // Sim fakes credentials, so this is refused on the MODE, as the
             // capacity edit is.
             if self.options.mode != Mode::Live {
@@ -39983,6 +40630,13 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             if self.options.mode != Mode::Live {
                 return;
             }
+            // Minimized: keep the state, draw nothing. The outcome is applied
+            // by the `AsgProtectionDone` handler, not by this drawing.
+            if !self.dock.begin("asg_protection", "Instance Protection") {
+                self.asg_protection_dialog = Some(dlg);
+                return;
+            }
+            let mut minimize = false;
             let mut profiles: Vec<(String, String)> = self
                 .config
                 .profiles
@@ -40066,13 +40720,16 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             let mut reload = false;
 
             egui::Window::new("Instance Protection")
+                .id(egui::Id::new("asg_protection"))
                 .collapsible(false)
                 .resizable(true)
                 .default_width(560.0)
                 .open(&mut open)
                 .pivot(egui::Align2::CENTER_CENTER)
                 .default_pos(ctx.content_rect().center())
-                .show(ctx, |ui| match &dlg.stage {
+                .show(ctx, |ui| {
+                    minimize |= minimize_row(ui);
+                    match &dlg.stage {
                     ProtectionStage::Pick => {
                         ui.horizontal(|ui| {
                             ui.label("Account(s):");
@@ -40291,8 +40948,12 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                             }
                         });
                     }
+                    }
                 });
 
+            if minimize {
+                self.dock.minimize("asg_protection");
+            }
             if reload {
                 dlg.accounts.clear();
             }
@@ -40368,6 +41029,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 settled_at: None,
             });
             dlg.stage = ProtectionStage::Running;
+            self.dock.set_running("asg_protection");
             let tx = self.proc_tx.clone();
             let egui_ctx = self.egui_ctx.clone();
             let in_flight = Arc::clone(&self.asg_capacity_in_flight);
@@ -47526,6 +48188,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             if self.egui_ctx.is_none() {
                 self.egui_ctx = Some(ctx.clone());
             }
+            self.dock.begin_frame();
             // Started here rather than in `App::new` so the thread has a
             // real `Context` to wake the UI with; a no-op after the first
             // frame.
@@ -47535,7 +48198,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             // written at each of the four places that close that window —
             // one of them would eventually forget.
             self.alerts_window_open.store(
-                self.alerts_window.is_some(),
+                self.alerts_window.is_some() && !self.dock.is_minimized("alerts"),
                 std::sync::atomic::Ordering::Relaxed,
             );
             let update_result = panic::catch_unwind(AssertUnwindSafe(|| {
@@ -48096,12 +48759,14 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                 // environment's override.
                                 let ssh_user =
                                     self.config.resolve_ssh_user(&profile_id, "");
-                                self.settings_pem_dialog = Some(SettingsPemDialog {
-                                    profile_id,
-                                    pem_path,
-                                    ssh_user,
-                                    ask_again: false,
-                                });
+                                if !self.reveal_if_minimized("settings_pem") {
+                                    self.settings_pem_dialog = Some(SettingsPemDialog {
+                                        profile_id,
+                                        pem_path,
+                                        ssh_user,
+                                        ask_again: false,
+                                    });
+                                }
                                 ui.close();
                             }
                             // The reciprocal of `discovery_should_open`'s
@@ -48151,18 +48816,20 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                     profile_sort_key(pa, &a.profile_id)
                                         .cmp(&profile_sort_key(pb, &b.profile_id))
                                 });
-                                self.manage_accounts_dialog = Some(ManageAccountsDialog {
-                                    rows,
-                                    selected: None,
-                                    environments: self.config.user_environments.clone(),
-                                    colors: self.config.account_colors.clone(),
-                                    env_tags: self.config.profile_env_tags.clone(),
-                                    reset_colors: HashSet::new(),
-                                    error: None,
-                                    new_env_name: String::new(),
-                                    new_env_vault: String::new(),
-                                    dismissed: self.config.accounts_dismissed.clone(),
-                                });
+                                if !self.reveal_if_minimized("manage_accounts") {
+                                    self.manage_accounts_dialog = Some(ManageAccountsDialog {
+                                        rows,
+                                        selected: None,
+                                        environments: self.config.user_environments.clone(),
+                                        colors: self.config.account_colors.clone(),
+                                        env_tags: self.config.profile_env_tags.clone(),
+                                        reset_colors: HashSet::new(),
+                                        error: None,
+                                        new_env_name: String::new(),
+                                        new_env_vault: String::new(),
+                                        dismissed: self.config.accounts_dismissed.clone(),
+                                    });
+                                }
                                 ui.close();
                             }
                             ui.separator();
@@ -48264,6 +48931,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                 });
                             }
                             if ui.button("File Browser Defaults...").clicked() {
+                                let _ = self.reveal_if_minimized("file_browser_defaults");
                                 self.show_file_browser_defaults = true;
                                 ui.close();
                             }
@@ -48299,6 +48967,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                 ctx.request_repaint();
                             }
                         }
+
+                        // Minimized dialogs: one chip each, right of Edit.
+                        render_dock_chips(ui, &mut self.dock);
                     });
 
                     ui.horizontal(|ui| {
@@ -48840,29 +49511,31 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                     &mut secondary_id,
                                     &mut secondary_query,
                                 );
-                                self.create_user_dialog = Some(CreateUserDialog {
-                                    mode,
-                                    username: String::new(),
-                                    env_profile_id: env,
-                                    env_name,
-                                    grant_sudo: false,
-                                    reset_key: true,
-                                    send_email: true,
-                                    use_own_pem: false,
-                                    ticket: String::new(),
-                                    ticket_ack: None,
-                                    own_pem_path: String::new(),
-                                    pem_env_ack: None,
-                                    run_now: false,
-                                    confirm_delete: false,
-                confirm_protected: false,
-                                    primary_query,
-                                    secondary_query,
-                                    primary_id,
-                                    secondary_id,
-                                    error: None,
-                                    focus_top: true,
-                                });
+                                if !self.reveal_if_minimized(&format!("cnu:{}", mode.title())) {
+                                    self.create_user_dialog = Some(CreateUserDialog {
+                                        mode,
+                                        username: String::new(),
+                                        env_profile_id: env,
+                                        env_name,
+                                        grant_sudo: false,
+                                        reset_key: true,
+                                        send_email: true,
+                                        use_own_pem: false,
+                                        ticket: String::new(),
+                                        ticket_ack: None,
+                                        own_pem_path: String::new(),
+                                        pem_env_ack: None,
+                                        run_now: false,
+                                        confirm_delete: false,
+                    confirm_protected: false,
+                                        primary_query,
+                                        secondary_query,
+                                        primary_id,
+                                        secondary_id,
+                                        error: None,
+                                        focus_top: true,
+                                    });
+                                }
                             }
                         }
 
@@ -48906,7 +49579,10 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                     .to_string()
                             };
                             if ui.add(button).on_hover_text(hover).clicked() {
-                                if self.alerts_window.is_some() {
+                                if self.reveal_if_minimized("alerts") {
+                                    // Minimized: the button brings it back
+                                    // rather than closing it.
+                                } else if self.alerts_window.is_some() {
                                     self.alerts_window = None;
                                 } else if self.alerts_auth.is_complete() {
                                     self.alerts_window = Some(AlertsWindow::new());
@@ -48973,7 +49649,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                 .on_hover_text(hover)
                                 .clicked()
                             {
-                                if self.jira_window.is_some() {
+                                if self.reveal_if_minimized("jira_tickets") {
+                                    // Minimized: bring it back, do not close it.
+                                } else if self.jira_window.is_some() {
                                     self.jira_window = None;
                                     self.jira_window_open
                                         .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -48997,7 +49675,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                 "Port Forwards".to_string()
                             };
                             if ui.button(label).clicked() {
-                                self.show_port_forwards = !self.show_port_forwards;
+                                if !self.reveal_if_minimized("port_forwards") {
+                                    self.show_port_forwards = !self.show_port_forwards;
+                                }
                             }
                         }
 
@@ -50057,6 +50737,10 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     MainTab::Log => self.render_log_panel(ui),
                 });
             }));
+            // After every dialog has had its chance to call `dock.begin`: an
+            // entry whose dialog did not run this frame (gate closed, state
+            // dropped) loses its chip.
+            self.dock.end_frame();
 
             if let Err(payload) = update_result {
                 let panic_message = format!(
@@ -50639,6 +51323,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             last_prepped_prompt: String::new(),
             paste_write_at: None,
             paste_write_bytes: 0,
+            prep: Arc::new(ec2_manager::prep_gate::PrepGate::default()),
             prompt_ready: Arc::new((Mutex::new(0), Condvar::new())),
             at_prompt_last_frame: false,
             last_prompt_abs_row: None,
@@ -60227,6 +60912,54 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         rows.iter()
             .filter_map(|(t, r)| r.as_ref().err().map(|e| format!("{}: {e}", t.name)))
             .collect()
+    }
+
+    /// The chip verdict for a TERMINAL Cassandra event, `None` for progress
+    /// lines. Pure so the good/bad rule is tested without a window.
+    fn cassandra_event_verdict(event: &CassandraEvent) -> Option<(DockStatus, String)> {
+        let names = |v: Vec<cassandra_flow::Target>| {
+            v.into_iter().map(|t| t.name).collect::<Vec<_>>().join(", ")
+        };
+        let by_nodes = |failed: Vec<cassandra_flow::Target>, ok: &str| {
+            if failed.is_empty() {
+                (DockStatus::Good, ok.to_string())
+            } else {
+                (DockStatus::Bad, format!("problem on: {}", names(failed)))
+            }
+        };
+        let by_rows = |failed: Vec<String>, ok: &str| {
+            if failed.is_empty() {
+                (DockStatus::Good, ok.to_string())
+            } else {
+                (DockStatus::Bad, failed.join("; "))
+            }
+        };
+        Some(match event {
+            CassandraEvent::DryRun(rows) => {
+                let passed = rows.iter().filter(|r| r.dry_run_ok).count();
+                let status = if passed == rows.len() { DockStatus::Good } else { DockStatus::Bad };
+                (status, format!("dry run: {passed} of {} passed", rows.len()))
+            }
+            CassandraEvent::Preflight(rows) => {
+                let read = rows.iter().filter(|r| r.raw.is_ok()).count();
+                let status = if read == rows.len() { DockStatus::Good } else { DockStatus::Bad };
+                (status, format!("preflight: {read} of {} node(s) read", rows.len()))
+            }
+            CassandraEvent::Applied(rep)
+            | CassandraEvent::Restarted(rep)
+            | CassandraEvent::Watched(rep) => {
+                by_nodes(cassandra_flow::apply_failed_nodes(rep), "all nodes ok")
+            }
+            CassandraEvent::RolledBack(rep) => {
+                by_nodes(cassandra_flow::rollback_failed_nodes(rep), "all nodes rolled back")
+            }
+            CassandraEvent::Scheduled(rows) => by_rows(cassandra_failed_rows(rows), "restart scheduled"),
+            CassandraEvent::Cancelled(rows) => by_rows(cassandra_failed_rows(rows), "schedule cancelled"),
+            CassandraEvent::Failed(msg) => (DockStatus::Bad, msg.clone()),
+            CassandraEvent::Log(_)
+            | CassandraEvent::ParamDates(_)
+            | CassandraEvent::Diagnostics(_) => return None,
+        })
     }
 
     /// One node's cancel outcome in words, for the log. ASCII only.
@@ -76366,6 +77099,780 @@ drwxr-xr-x 5 user user 4096 Jan 10 12:00 ..
             let rest = &src[start + signature.len()..];
             let end = rest.find("\n        fn ").unwrap_or(rest.len());
             &src[start..start + signature.len() + end]
+        }
+
+        /// The minimized-dialog chips sit in the top bar's menu row, after Edit.
+        #[test]
+        fn the_dock_is_drawn_after_the_edit_menu_in_the_top_bar() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let top = src.find("TopBottomPanel::top(\"top\")").expect("top bar");
+            let edit = src[top..].find("ui.menu_button(\"Edit\"").expect("Edit menu") + top;
+            let chips = src[top..].find("render_dock_chips(ui, &mut self.dock)").expect("chips") + top;
+            assert!(chips > edit, "chips must come after the Edit menu");
+        }
+
+        /// Many chips must scroll rather than widen the bar past the window.
+        #[test]
+        fn the_dock_chips_scroll_horizontally() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let body = method_body(src, "fn render_dock_chips(");
+            assert!(body.contains("ScrollArea::horizontal()"), "{body}");
+        }
+
+        /// One sweep per frame: begin before anything draws, end after every
+        /// dialog has had its chance to call `dock.begin`.
+        #[test]
+        fn the_dock_frame_hooks_wrap_the_update() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let body = method_body(src, "fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame)");
+            let begin = body.find("self.dock.begin_frame()").expect("begin_frame");
+            let unwind = body.find("catch_unwind").expect("catch_unwind");
+            let end = body.find("self.dock.end_frame()").expect("end_frame");
+            let err = body.find("if let Err(payload) = update_result").expect("err arm");
+            assert!(begin < unwind && unwind < end && end < err);
+        }
+
+        #[test]
+        fn the_minimize_button_and_chips_are_ascii() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let free_fn = |sig: &str| -> String {
+                let start = src.find(sig).unwrap_or_else(|| panic!("no {sig}"));
+                let rest = &src[start..];
+                rest[..rest.find("\n    /// ").unwrap_or(rest.len())].to_string()
+            };
+            assert!(free_fn("fn minimize_row(").is_ascii());
+            assert!(free_fn("fn render_dock_chips(").is_ascii());
+        }
+
+        /// Vault Health is docked: it asks the dock whether to draw, keeps its
+        /// state while minimized, and has a stable window id.
+        #[test]
+        fn the_vault_health_dialog_is_docked() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let body = method_body(src, "fn render_vault_health_dialog(");
+            let begin = body.find("self.dock.begin(\"vault_health\"").expect("begin");
+            let after = &body[begin..];
+            let ret = after.find("return;").expect("early return");
+            assert!(
+                after[..ret].contains("self.vault_health_dialog = Some(dlg)"),
+                "a minimized dialog must keep its state"
+            );
+            assert!(body.contains(".id(egui::Id::new(\"vault_health\"))"));
+            assert!(body.contains("minimize_row(ui)"));
+            assert!(body.contains("self.dock.minimize(\"vault_health\")"));
+        }
+
+        /// Disk Utilization Check is docked. It drains its worker channel in
+        /// the render method, so the "minimized?" return must come AFTER that
+        /// drain or a hidden dialog never learns its result.
+        #[test]
+        fn the_disk_dialog_is_docked_and_drains_before_it_can_hide() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let body = method_body(src, "fn render_disk_script_dialog(");
+            let drain = body.find("for e in events").expect("drain");
+            let begin = body.find("self.dock.begin(\"disk_util\"").expect("begin");
+            assert!(drain < begin, "drain events before deciding to hide");
+            let ret = body[begin..].find("return;").expect("early return");
+            assert!(body[begin..begin + ret].contains("self.disk_script_dialog = Some(dlg)"));
+            assert!(body.contains(".id(egui::Id::new(\"disk_util\"))"));
+            assert!(body.contains("minimize_row(ui)"));
+            assert!(body.contains("self.dock.minimize(\"disk_util\")"));
+            assert!(body.contains("self.dock.report(\"disk_util\", DockStatus::Good"));
+            assert!(body.contains("self.dock.report(\"disk_util\", DockStatus::Bad"));
+            let start = method_body(src, "fn start_disk_script_worker(");
+            assert!(start.contains("self.dock.set_running(\"disk_util\")"));
+        }
+
+        /// User Sync is docked; its outcomes are applied in `poll_user_sync`,
+        /// which runs whether or not the window is drawn.
+        #[test]
+        fn the_user_sync_dialog_is_docked_and_reports_from_the_poll() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let body = method_body(src, "fn render_user_sync_dialog(");
+            let begin = body.find("self.dock.begin(\"user_sync\"").expect("begin");
+            let ret = body[begin..].find("return;").expect("early return");
+            assert!(body[begin..begin + ret].contains("self.user_sync_dialog = Some(dlg)"));
+            assert!(body.contains(".id(egui::Id::new(\"user_sync\"))"));
+            assert!(body.contains("minimize_row(ui)"));
+            assert!(body.contains("self.dock.minimize(\"user_sync\")"));
+            assert!(body.contains("self.dock.set_running(\"user_sync\")"));
+            let poll = method_body(src, "fn poll_user_sync(");
+            assert!(poll.contains("self.dock.report(\"user_sync\", DockStatus::Good"));
+            assert!(poll.contains("self.dock.report(\"user_sync\", DockStatus::Bad"));
+        }
+
+        /// The two launcher dialogs (Bastion New User / Delete / Restore and
+        /// Vault IAM) are docked for minimize, one key per mode so a chip says
+        /// which one it is. They close themselves on Run, so there is nothing
+        /// to flash.
+        #[test]
+        fn the_launcher_dialogs_are_docked_per_mode() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            for (sig, state) in [
+                ("fn render_create_user_dialog(", "self.create_user_dialog = Some(dlg)"),
+                ("fn render_vault_iam_dialog(", "self.vault_iam_dialog = Some(dlg)"),
+            ] {
+                let body = method_body(src, sig);
+                let begin = body.find("self.dock.begin(&dock_key").unwrap_or_else(|| panic!("begin in {sig}"));
+                let ret = body[begin..].find("return;").expect("early return");
+                assert!(body[begin..begin + ret].contains(state), "{sig} must keep its state");
+                assert!(body.contains(".id(egui::Id::new(dock_key.as_str()))"), "{sig}");
+                assert!(body.contains("minimize_row(ui)"), "{sig}");
+                assert!(body.contains("self.dock.minimize(&dock_key)"), "{sig}");
+            }
+        }
+
+        /// Fix Missing Agent Info / Ansible Deploy stays open while it works and
+        /// learns its results in `handle_agent_rem_event`, outside the render.
+        #[test]
+        fn the_agent_remediation_dialog_is_docked_and_reports_from_its_event_handler() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let body = method_body(src, "fn render_agent_rem_dialog(");
+            let begin = body.find("self.dock.begin(&dock_key").expect("begin");
+            let ret = body[begin..].find("return;").expect("early return");
+            assert!(body[begin..begin + ret].contains("self.agent_rem_dialog = Some(dlg)"));
+            assert!(body.contains(".id(egui::Id::new(dock_key.as_str()))"));
+            assert!(body.contains("minimize_row(ui)"));
+            assert!(body.contains("self.dock.minimize(&dock_key)"));
+            let ev = method_body(src, "fn handle_agent_rem_event(");
+            assert!(ev.contains("DockStatus::Good") && ev.contains("DockStatus::Bad"));
+            let start = method_body(src, "fn start_agent_rem_run(");
+            assert!(start.contains("self.dock.set_running("));
+        }
+
+        /// Cassandra Cert (stays open while jobs run) and Schedule restart (a
+        /// form that closes on submit) are docked. Scheduled restart is NOT:
+        /// it deliberately has no close button and a toolbar notice tracks it.
+        #[test]
+        fn the_cassandra_dialogs_are_docked() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            for (sig, key, state) in [
+                ("fn render_cassandra_dialog(", "cassandra_cert", "self.cassandra_dialog = Some(dlg)"),
+                ("fn render_cassandra_schedule_dialog(", "cassandra_schedule", "self.cassandra_schedule_dialog = Some(sd)"),
+            ] {
+                let body = method_body(src, sig);
+                let begin = body.find(&format!("self.dock.begin(\"{key}\"")).unwrap_or_else(|| panic!("begin in {sig}"));
+                let ret = body[begin..].find("return;").expect("early return");
+                assert!(body[begin..begin + ret].contains(state), "{sig} must keep its state");
+                assert!(body.contains("minimize_row(ui)"), "{sig}");
+                assert!(body.contains(&format!("self.dock.minimize(\"{key}\")")), "{sig}");
+            }
+            let main = method_body(src, "fn render_cassandra_dialog(");
+            assert!(main.contains(".id(egui::Id::new(\"cassandra_cert\"))"));
+            let result = method_body(src, "fn render_cassandra_schedule_result(");
+            assert!(!result.contains("self.dock."), "the Scheduled restart window cannot be hidden");
+        }
+
+        /// A result flashes the chip only from the ACCEPTED-event path of
+        /// `handle_cassandra_event`: a forgotten job's late event returns
+        /// before it, and `start_cassandra_job` marks the chip running.
+        #[test]
+        fn cassandra_reports_only_for_accepted_events() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let body = method_body(src, "fn handle_cassandra_event(");
+            let stale = body.find("cassandra_stale_event_lines(").expect("stale branch");
+            let report = body.find("self.dock.report(\"cassandra_cert\"").expect("report");
+            assert!(stale < report, "stale events must return before any report");
+            assert!(body.contains("cassandra_event_verdict(&event)"));
+            let start = method_body(src, "fn start_cassandra_job(");
+            assert!(start.contains("self.dock.set_running(\"cassandra_cert\")"));
+        }
+
+        #[test]
+        fn a_failed_cassandra_job_is_bad_and_a_log_line_reports_nothing() {
+            let (status, detail) =
+                cassandra_event_verdict(&CassandraEvent::Failed("no account".into())).expect("terminal");
+            assert_eq!(status, DockStatus::Bad);
+            assert!(detail.contains("no account"));
+            assert!(cassandra_event_verdict(&CassandraEvent::Log("x".into())).is_none());
+            let (ok, _) = cassandra_event_verdict(&CassandraEvent::Scheduled(Vec::new())).expect("terminal");
+            assert_eq!(ok, DockStatus::Good);
+        }
+
+        /// Instance Protection stays open while it runs: docked, and its
+        /// outcome (read where `AsgProtectionDone` lands) flashes the chip.
+        /// The capacity and refresh dialogs are confirmations and stay
+        /// un-minimizable: their tick is the guard.
+        #[test]
+        fn the_protection_dialog_is_docked_and_the_asg_confirmations_are_not() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let body = method_body(src, "fn render_asg_protection_dialog(");
+            let begin = body.find("self.dock.begin(\"asg_protection\"").expect("begin");
+            let ret = body[begin..].find("return;").expect("early return");
+            assert!(body[begin..begin + ret].contains("self.asg_protection_dialog = Some(dlg)"));
+            assert!(body.contains(".id(egui::Id::new(\"asg_protection\"))"));
+            assert!(body.contains("minimize_row(ui)"));
+            assert!(body.contains("self.dock.minimize(\"asg_protection\")"));
+            assert!(method_body(src, "fn start_asg_protection_run(").contains("self.dock.set_running(\"asg_protection\")"));
+            let done = src.find("ProcEvent::AsgProtectionDone").expect("done handler");
+            let rest = &src[done..];
+            let flat: String = rest[..rest.len().min(6000)].split_whitespace().collect();
+            assert!(flat.contains("self.dock.report(\"asg_protection\""));
+            for sig in ["fn render_asg_capacity_dialog(", "fn render_asg_refresh_confirm("] {
+                assert!(!method_body(src, sig).contains("self.dock."), "{sig} is a confirmation");
+            }
+        }
+
+        /// Windows that must NOT get a minimize button: decisions that block
+        /// until answered, confirmations whose tick is the guard, notices that
+        /// deliberately cannot be hidden, and the transient/close prompts.
+        const NO_MINIMIZE_FNS: &[&str] = &[
+            "render_fed_stall_prompt",
+            "render_hosts_prompt",
+            "render_exclude_env_confirm",
+            "render_ack_all_confirm",
+            "render_run_remediation_confirm",
+            "render_script_delete_confirm",
+            "render_pat_dialog",
+            "render_ticket_check",
+            "render_pem_env_prompt",
+            "render_script_result_popup",
+            "render_power_confirm",
+            "render_asg_capacity_dialog",
+            "render_asg_refresh_confirm",
+            "render_cassandra_schedule_result",
+            "render_editor_tab_bar",
+            // Holds "Active Connections" (blocks closing), "WSL Setup
+            // Required" and the colour picker: all decisions.
+            "update",
+        ];
+
+        /// A window added later cannot silently skip minimize: it is docked,
+        /// or it is on the list above on purpose.
+        #[test]
+        fn every_window_is_docked_or_a_listed_decision_popup() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let mut names: Vec<String> = Vec::new();
+            let mut from = 0;
+            while let Some(i) = src[from..].find("egui::Window::new(") {
+                let at = from + i;
+                from = at + 1;
+                let fn_at = src[..at]
+                    .rfind("\n        fn ")
+                    .or_else(|| src[..at].rfind("\n    fn "))
+                    .expect("an enclosing fn");
+                let head = &src[fn_at..];
+                let name_start = head.find("fn ").unwrap() + 3;
+                let name: String = head[name_start..]
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            let mut undocked: Vec<&String> = Vec::new();
+            for name in &names {
+                if NO_MINIMIZE_FNS.contains(&name.as_str()) {
+                    continue;
+                }
+                let body = method_body(src, &format!("fn {name}("));
+                if !(body.contains("self.dock.begin(") && body.contains("minimize_row(ui)")) {
+                    undocked.push(name);
+                }
+            }
+            assert!(undocked.is_empty(), "windows with no minimize: {undocked:?}");
+            for listed in NO_MINIMIZE_FNS {
+                assert!(src.contains(&format!("fn {listed}(")), "stale NO_MINIMIZE entry {listed}");
+            }
+        }
+
+        /// Two dialogs sharing a key would share one chip and one minimized
+        /// flag. Literal keys are collected from `begin("..."` and
+        /// `let dock_key = "..."` and must all differ.
+        #[test]
+        fn no_two_dock_keys_are_the_same_literal() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let mut keys: Vec<String> = Vec::new();
+            for line in src.lines() {
+                for marker in ["self.dock.begin(\"", "let dock_key = \""] {
+                    if let Some(i) = line.find(marker) {
+                        let rest = &line[i + marker.len()..];
+                        keys.push(rest[..rest.find('"').expect("closing quote")].to_string());
+                    }
+                }
+            }
+            assert!(keys.len() >= 10, "found {} keys", keys.len());
+            let mut sorted = keys.clone();
+            sorted.sort();
+            let before = sorted.len();
+            sorted.dedup();
+            assert_eq!(before, sorted.len(), "duplicate dock key in {keys:?}");
+        }
+
+        /// The Jira and Alerts badge polls stand down while their window is
+        /// open, because the window refreshes itself. A MINIMIZED window does
+        /// not refresh, so it must not hold the badge poll off.
+        #[test]
+        fn a_minimized_jira_or_alerts_window_does_not_hold_its_badge_poll_off() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let jira = method_body(src, "fn render_jira_window(");
+            let begin = jira.find("self.dock.begin(").expect("begin");
+            let ret = jira[begin..].find("return;").expect("early return");
+            let flat = |s: &str| s.split_whitespace().collect::<String>();
+            assert!(
+                flat(&jira[begin..begin + ret]).contains("jira_window_open.store(false"),
+                "minimized: the badge poll must resume"
+            );
+            let drawn = &jira[begin + ret..];
+            assert!(
+                flat(&drawn[..drawn.find("egui::Window::new(").expect("window")])
+                    .contains("jira_window_open.store(true"),
+                "restored: the window refreshes again, so the poll stands down"
+            );
+            let update = method_body(src, "fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame)");
+            assert!(flat(update).contains("self.alerts_window.is_some()&&!self.dock.is_minimized(\"alerts\")"));
+        }
+
+        // ---- Final review fixes (one pass) ---------------------------------
+
+        /// Finding 1: minimizing a ticket must not drop the editors the loop
+        /// has already taken out of it (typed description, comment, due date,
+        /// a half-answered transition prompt).
+        #[test]
+        fn a_hidden_ticket_window_keeps_its_open_editors() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let body = method_body(src, "fn render_jira_ticket_windows(");
+            let begin = body.find("self.dock.begin(").expect("begin");
+            let cont = body[begin..].find("continue;").expect("continue");
+            let hidden = &body[begin..begin + cont];
+            for field in [
+                ".desc_edit = desc_edit",
+                ".comment_edit = comment_edit",
+                ".due_edit = due_edit",
+                ".pending_transition = pending",
+            ] {
+                assert!(hidden.contains(field), "a minimized ticket must put back {field}");
+            }
+        }
+
+        /// Finding 2: egui never forgets a hidden window's layer, so Escape
+        /// would close a minimized ticket or alert. It must skip them, and
+        /// opening one that is minimized restores it rather than raising a
+        /// layer that is not drawn.
+        #[test]
+        fn escape_never_closes_a_minimized_window_and_opening_one_restores_it() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let esc = method_body(src, "fn close_top_window_on_escape(");
+            assert!(esc.matches("is_minimized(").count() >= 2, "tickets and alerts");
+            assert!(method_body(src, "fn open_jira_ticket(").contains("reveal_if_minimized("));
+            assert!(method_body(src, "fn open_alert_window(").contains("reveal_if_minimized("));
+        }
+
+        /// Finding 3: every way of opening a dockable dialog restores a
+        /// minimized one instead of replacing it, closing it, or doing nothing.
+        #[test]
+        fn opening_a_minimized_dialog_restores_it_instead_of_replacing_it() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            for (sig, key) in [
+                ("fn open_port_forward_login(", "pf_login"),
+                ("fn open_in_vscode(", "open_vscode"),
+                ("fn open_script_editor(", "script_editor"),
+                ("fn open_user_sync_dialog(", "user_sync"),
+                ("fn open_vault_iam_dialog(", "vault_iam"),
+                ("fn open_vault_health_dialog(", "vault_health"),
+                ("fn open_disk_script_dialog(", "disk_util"),
+                ("fn open_agent_rem_dialog(", "agent_rem:fix"),
+                ("fn open_ansible_deploy_dialog(", "agent_rem:ansible"),
+                ("fn open_cassandra_dialog(", "cassandra_cert"),
+                ("fn open_asg_protection_dialog(", "asg_protection"),
+            ] {
+                let body = method_body(src, sig);
+                assert!(body.contains("self.reveal_if_minimized("), "{sig}");
+                assert!(body.contains(key), "{sig} must name {key}");
+            }
+            let update = method_body(src, "fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame)");
+            for key in [
+                "settings_pem", "manage_accounts", "file_browser_defaults", "alerts",
+                "jira_tickets", "port_forwards", "cnu:",
+            ] {
+                assert!(
+                    update.contains(&format!("reveal_if_minimized(\"{key}")) || update.contains(&format!("reveal_if_minimized(&format!(\"{key}")),
+                    "update must reveal {key}"
+                );
+            }
+            assert!(method_body(src, "fn render_alerts_window(").contains("reveal_if_minimized(\"custom_alert\")"));
+            assert!(method_body(src, "fn render_port_forwards_window(").contains("reveal_if_minimized(\"add_forward\")"));
+        }
+
+        /// Finding 5: a start that is refused must not leave a chip pulsing
+        /// "running" for ever (it also repaints every frame while it does).
+        #[test]
+        fn a_refused_start_does_not_leave_a_running_chip() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let disk = method_body(src, "fn start_disk_script_worker(");
+            let running = disk.find("self.dock.set_running(\"disk_util\")").expect("set_running");
+            for refusal in ["no AWS context for that account", "Live mode only", "script_env_auth_warning("] {
+                assert!(disk.find(refusal).expect(refusal) < running, "{refusal} must come first");
+            }
+            let agent = method_body(src, "fn start_agent_rem_run(");
+            let flat: String = agent.split_whitespace().collect();
+            assert!(flat.contains("if!dlg.busy(){"), "everything refused: nothing is running");
+            let cass = method_body(src, "fn render_cassandra_dialog(");
+            let forget = cass.find("CassandraAction::ForgetStuck => {").expect("forget arm");
+            assert!(cass[forget..forget + 3500].contains("clear_running(\"cassandra_cert\")"));
+        }
+
+        // ---- Script worker vs the prep terminal ----------------------------
+
+        /// Records every write with the time it happened.
+        struct RecordingWriter(Arc<Mutex<Vec<(Instant, Vec<u8>)>>>);
+        impl Write for RecordingWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().push((Instant::now(), buf.to_vec()));
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        fn bump(prompt: &Arc<(Mutex<u64>, Condvar)>) {
+            let (lock, cvar) = &**prompt;
+            *lock.lock().unwrap() += 1;
+            cvar.notify_all();
+        }
+
+        /// A stand-in for the remote shell + the app's output loop. Ordinary
+        /// commands redraw a prompt 30ms after they are written. The prep
+        /// sequence (recognised by `exec bash`) is ten commands: the first
+        /// prompt appears after 50ms, then one more every 200ms, so it is
+        /// really finished ~1.45s after it was written. `on_prep_done` runs
+        /// at that moment (the real output loop feeds the marker there).
+        /// Returns the time the prep finished.
+        fn run_fake_shell(
+            writes: Arc<Mutex<Vec<(Instant, Vec<u8>)>>>,
+            prompt: Arc<(Mutex<u64>, Condvar)>,
+            stop: Arc<AtomicBool>,
+            on_prep_done: impl Fn(&[u8]) + Send + 'static,
+        ) -> std::thread::JoinHandle<Option<Instant>> {
+            std::thread::spawn(move || {
+                let mut seen = 0;
+                let mut prep_done = None;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let fresh: Vec<Vec<u8>> = {
+                        let w = writes.lock().unwrap();
+                        let new = w[seen..].iter().map(|(_, b)| b.clone()).collect();
+                        seen = w.len();
+                        new
+                    };
+                    for bytes in fresh {
+                        if String::from_utf8_lossy(&bytes).contains("exec bash") {
+                            std::thread::sleep(Duration::from_millis(50));
+                            bump(&prompt);
+                            for _ in 0..7 {
+                                std::thread::sleep(Duration::from_millis(200));
+                                bump(&prompt);
+                            }
+                            prep_done = Some(Instant::now());
+                            on_prep_done(&bytes);
+                            bump(&prompt);
+                        } else {
+                            std::thread::sleep(Duration::from_millis(30));
+                            bump(&prompt);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                prep_done
+            })
+        }
+
+        /// What the real output loop does when the remote shell prints the
+        /// marker: hand it to the gate.
+        fn feed_marker(gate: &ec2_manager::prep_gate::PrepGate) {
+            if let Some(m) = gate.pending_marker() {
+                gate.feed(format!("\x1b]0;{m}\x07").as_bytes());
+            }
+        }
+
+        /// Runs `steps` through the worker against the simulated shell and
+        /// returns (every write with its time, when the prep finished).
+        fn run_worker_against_fake_shell(
+            steps: Vec<&str>,
+            needs_prep: bool,
+            prep_wait: Duration,
+            gate: Arc<ec2_manager::prep_gate::PrepGate>,
+            feed_marker_when_prep_ends: bool,
+        ) -> (Vec<(Instant, String)>, Option<Instant>) {
+            let writes = Arc::new(Mutex::new(Vec::new()));
+            let writer: Arc<Mutex<Box<dyn Write + Send>>> =
+                Arc::new(Mutex::new(Box::new(RecordingWriter(writes.clone()))));
+            let prompt = Arc::new((Mutex::new(0u64), Condvar::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let g = gate.clone();
+            let shell = run_fake_shell(writes.clone(), prompt.clone(), stop.clone(), move |_| {
+                if feed_marker_when_prep_ends {
+                    feed_marker(&g);
+                }
+            });
+            let (done_tx, _done_rx) = mpsc::channel();
+            let (log_tx, _log_rx) = mpsc::channel();
+            run_script_worker(
+                writer,
+                prompt,
+                gate,
+                steps.into_iter().map(String::from).collect(),
+                false,
+                needs_prep,
+                prep_wait,
+                done_tx,
+                1,
+                log_tx,
+                "test".to_string(),
+            );
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let prep_done = shell.join().unwrap();
+            let log = writes
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(t, b)| (*t, String::from_utf8_lossy(b).to_string()))
+                .collect();
+            (log, prep_done)
+        }
+
+        fn written_at(log: &[(Instant, String)], needle: &str) -> Instant {
+            log.iter()
+                .find(|(_, b)| b.contains(needle))
+                .map(|(t, _)| *t)
+                .unwrap_or_else(|| panic!("{needle:?} was never written"))
+        }
+
+        /// THE BUG: the worker treated the first prompt redraw after the prep
+        /// as "prep finished" and sent the next step while the prep's other
+        /// nine commands were still running, so the two interleaved.
+        #[test]
+        fn a_step_is_never_sent_while_the_prep_terminal_is_still_running() {
+            let gate = Arc::new(ec2_manager::prep_gate::PrepGate::default());
+            let (log, prep_done) = run_worker_against_fake_shell(
+                vec!["sudo su - ansible", PREP_STEP_SENTINEL, "echo AFTER"],
+                false,
+                Duration::from_secs(10),
+                gate,
+                true,
+            );
+            let prep_done = prep_done.expect("the prep ran");
+            let after = written_at(&log, "echo AFTER");
+            assert!(
+                after >= prep_done,
+                "the next step was sent {:?} BEFORE the prep terminal finished",
+                prep_done.duration_since(after)
+            );
+            assert!(
+                log.iter().any(|(_, b)| b.contains("exec bash") && b.contains("__PREP_OK_%s__")),
+                "the prep must carry the end-of-prep marker"
+            );
+        }
+
+        /// A session that logs in with the automatic prep already running:
+        /// the script must not type its first command into it.
+        #[test]
+        fn the_first_step_waits_for_a_prep_that_is_already_running_at_login() {
+            let gate = Arc::new(ec2_manager::prep_gate::PrepGate::default());
+            gate.arm(); // the output loop's auto-prep
+            let g = gate.clone();
+            let fed_at = Arc::new(Mutex::new(None::<Instant>));
+            let f2 = fed_at.clone();
+            let feeder = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(700));
+                *f2.lock().unwrap() = Some(Instant::now());
+                feed_marker(&g);
+            });
+            let (log, _) = run_worker_against_fake_shell(
+                vec!["echo FIRST"],
+                false,
+                Duration::from_secs(10),
+                gate,
+                true,
+            );
+            feeder.join().unwrap();
+            let first = written_at(&log, "echo FIRST");
+            let fed = fed_at.lock().unwrap().expect("fed");
+            assert!(first >= fed, "typed into a prep that was still running");
+        }
+
+        /// A script with no prep step of its own (Vault IAM) on a session
+        /// nobody has prepped: the worker preps first, and waits for it.
+        #[test]
+        fn a_run_with_no_prep_step_preps_first_and_waits_for_it() {
+            let gate = Arc::new(ec2_manager::prep_gate::PrepGate::default());
+            let (log, prep_done) = run_worker_against_fake_shell(
+                vec!["echo ONLY"],
+                true,
+                Duration::from_secs(10),
+                gate,
+                true,
+            );
+            assert!(log[0].1.contains("exec bash"), "the prep goes out before any step");
+            assert!(written_at(&log, "echo ONLY") >= prep_done.expect("the prep ran"));
+        }
+
+        /// If the marker never arrives (the prep itself broke) the run carries
+        /// on after the wait rather than hanging for ever.
+        #[test]
+        fn a_prep_that_never_reports_does_not_wedge_the_run() {
+            let gate = Arc::new(ec2_manager::prep_gate::PrepGate::default());
+            let t = Instant::now();
+            let (log, _) = run_worker_against_fake_shell(
+                vec![PREP_STEP_SENTINEL, "echo AFTER"],
+                false,
+                Duration::from_millis(500),
+                gate.clone(),
+                false,
+            );
+            written_at(&log, "echo AFTER");
+            assert!(!gate.in_flight(), "the gate is released when it gives up");
+            assert!(t.elapsed() < Duration::from_secs(8));
+        }
+
+        /// The wiring the worker tests cannot see: every chunk of terminal
+        /// output reaches the gate, the automatic prep arms it (so a script
+        /// that starts at the same moment waits for it), and a spawned run
+        /// takes ownership of the prep so the automatic one cannot start in
+        /// the middle of it.
+        #[test]
+        fn the_prep_gate_is_fed_armed_and_owned_by_the_script() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let flat = |s: &str| s.split_whitespace().collect::<String>();
+            let poll = flat(&src[src.find("respond_to_terminal_queries(session, &bytes);").expect("output loop")..]);
+            let feed = poll.find("session.prep.feed(&bytes)").expect("the loop feeds the gate");
+            let auto = poll.find("session.ps1_auto_sent=true;").expect("the auto prep");
+            assert!(feed < auto, "feed before deciding to auto-prep");
+            let auto_arm = poll[auto..].find("session.prep.arm()").expect("auto prep arms the gate");
+            let auto_send = poll[auto..].find("stdin.write_all(&prep)").expect("auto prep writes");
+            assert!(auto_arm < auto_send, "arm before the prep is written");
+            let pump = flat(method_body(src, "fn pump_script_runs("));
+            assert!(pump.contains("Arc::clone(&session.prep)"));
+            assert!(pump.contains("session.ps1_auto_sent=true;"), "the script owns the prep");
+            assert!(pump.contains("SCRIPT_PREP_WAIT"));
+            // No fixed guess about how long the prep takes may creep back in.
+            let worker = &src[src.find("fn run_script_worker(").unwrap()..];
+            let worker = &worker[..worker.find("\n    }\n").unwrap()];
+            assert!(!worker.contains("PREP_SETTLE"), "wait for the marker, not a sleep");
+            assert!(worker.contains("prep.wait_idle("));
+        }
+
+        /// Waiting for the shell to go quiet is for AFTER a prep only. Paying
+        /// it before every ordinary step would add 0.4s to each of a long
+        /// script's dozens of steps (more on a slow link, where every step
+        /// is already slow).
+        #[test]
+        fn ordinary_steps_pay_no_quiet_wait() {
+            let gate = Arc::new(ec2_manager::prep_gate::PrepGate::default());
+            let t = Instant::now();
+            let (log, _) = run_worker_against_fake_shell(
+                vec!["echo 1", "echo 2", "echo 3", "echo 4", "echo 5", "echo 6"],
+                false,
+                Duration::from_secs(10),
+                gate,
+                true,
+            );
+            assert_eq!(log.len(), 6);
+            // Each step is ~30ms for the shell plus the worker's 150ms settle.
+            assert!(
+                t.elapsed() < Duration::from_millis(1800),
+                "six plain steps took {:?}: a quiet wait is being paid per step",
+                t.elapsed()
+            );
+        }
+
+        /// A far-away instance can take many seconds to hand over a terminal.
+        /// Nothing may be typed before its first prompt, and the prep that
+        /// follows is waited for however long it takes (up to the bound).
+        #[test]
+        fn a_slow_login_is_waited_out_before_anything_is_typed() {
+            let writes = Arc::new(Mutex::new(Vec::new()));
+            let writer: Arc<Mutex<Box<dyn Write + Send>>> =
+                Arc::new(Mutex::new(Box::new(RecordingWriter(writes.clone()))));
+            let prompt = Arc::new((Mutex::new(0u64), Condvar::new()));
+            let gate = Arc::new(ec2_manager::prep_gate::PrepGate::default());
+            let stop = Arc::new(AtomicBool::new(false));
+            let g = gate.clone();
+            let shell = run_fake_shell(writes.clone(), prompt.clone(), stop.clone(), move |_| feed_marker(&g));
+            let first_prompt_at = Arc::new(Mutex::new(None::<Instant>));
+            let (p, fp) = (prompt.clone(), first_prompt_at.clone());
+            let login = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(1500)); // the slow handshake
+                *fp.lock().unwrap() = Some(Instant::now());
+                bump(&p);
+            });
+            let (done_tx, _done_rx) = mpsc::channel();
+            let (log_tx, _log_rx) = mpsc::channel();
+            run_script_worker(
+                writer,
+                prompt,
+                gate,
+                vec!["echo HI".to_string()],
+                true, // a freshly opened session
+                true, // nobody has prepped it
+                Duration::from_secs(10),
+                done_tx,
+                1,
+                log_tx,
+                "test".to_string(),
+            );
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let prep_done = shell.join().unwrap().expect("the prep ran");
+            login.join().unwrap();
+            let log: Vec<(Instant, String)> = writes
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(t, b)| (*t, String::from_utf8_lossy(b).to_string()))
+                .collect();
+            let first = first_prompt_at.lock().unwrap().expect("login happened");
+            assert!(log[0].0 >= first, "typed before the terminal was up");
+            assert!(written_at(&log, "echo HI") >= prep_done, "typed into the prep");
+        }
+
+        /// A node-exporter / Filebeat run that stops making progress ends
+        /// instead of ticking to the one-hour cap.
+        #[test]
+        fn a_stuck_node_run_is_caught_and_stops_the_timer() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let flat = |s: &str| s.split_whitespace().collect::<String>();
+            let poll = flat(method_body(src, "fn poll_agent_rem_node_run("));
+            // "Started" is remembered, never re-derived from what is on screen.
+            assert!(poll.contains("j.started=true"), "sticky started flag");
+            assert!(poll.contains("ad::stuck_reason("));
+            // Every unfinished job is ended with the reason, so nothing ticks.
+            assert!(poll.contains("finish_agent_rem_node_job("));
+            // The cancel (Ctrl+C + unset) is for a run that NEVER started only.
+            assert_eq!(poll.matches("cancel_unstarted_bytes()").count(), 1);
+            let guard = poll.find("matches!(stuck,ad::Stuck::NeverStarted(_))").expect("the guard");
+            let cancel = poll.find("cancel_unstarted_bytes()").expect("cancel");
+            assert!(guard < cancel, "the cancel sits inside the never-started guard");
+            // ...and the guard closes before the jobs are ended, so a silent
+            // (started) run never reaches the cancel.
+            let ends = poll.find("for(i,_,_)in&pending").expect("jobs ended");
+            assert!(cancel < ends);
+            // The worker's "everything typed" signal feeds the rule.
+            let done = flat(method_body(src, "fn poll_script_events("));
+            assert!(done.contains("agent_rem_node_run.as_mut()") && done.contains(".sent_at"));
+            let fin = flat(method_body(src, "fn finish_agent_rem_node_job("));
+            assert!(fin.contains("prev_done_at=Some("));
         }
 
         /// The byte offset, within `s`, of the `}` that closes the `{` at
