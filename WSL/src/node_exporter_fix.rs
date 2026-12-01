@@ -238,10 +238,10 @@ pub struct Timing {
 impl Timing {
     pub fn from_feature(f: &NodeExporterFixFeature) -> Self {
         Timing {
-            settle_ms: f.settle_mins * 60_000,
-            refresh_ceiling_ms: f.refresh_ceiling_mins * 60_000,
+            settle_ms: f.settle_mins.saturating_mul(60_000),
+            refresh_ceiling_ms: f.refresh_ceiling_mins.saturating_mul(60_000),
             batch_size: f.batch_size,
-            window_ms: f.occurrence_window_mins * 60_000,
+            window_ms: f.occurrence_window_mins.saturating_mul(60_000),
             max_playbook: f.max_occurrences,
             max_refresh: f.refresh_max_occurrences,
         }
@@ -288,7 +288,11 @@ struct Incident {
     refresh_started_at: Option<u64>,
     refresh_done: bool,
     ceiling_sent: bool,
-    escalate: bool,
+    /// Set once, by whichever path escalates first; nothing acts after it.
+    escalated: bool,
+    /// Edge for the caller (`take_escalation`); not set by the ceiling step,
+    /// whose `Step` is its own signal.
+    escalation_pending: bool,
 }
 
 #[derive(Debug)]
@@ -341,7 +345,8 @@ impl NodeExporterState {
                         refresh_started_at: None,
                         refresh_done: false,
                         ceiling_sent: false,
-                        escalate: false,
+                        escalated: false,
+                        escalation_pending: false,
                     },
                 );
                 Begin::Started
@@ -370,7 +375,7 @@ impl NodeExporterState {
     pub fn start_settle(&mut self, key: &str, now_ms: u64) {
         let settle = self.timing.settle_ms;
         if let Some(i) = self.running.get_mut(key) {
-            i.settle_deadline = Some(now_ms + settle);
+            i.settle_deadline = Some(now_ms.saturating_add(settle));
         }
     }
 
@@ -394,10 +399,14 @@ impl NodeExporterState {
         let Some(i) = self.running.get_mut(key) else {
             return BatchNext::Escalate;
         };
+        if i.escalated {
+            return BatchNext::Escalate;
+        }
         if !clean {
             if i.retried {
                 i.dropped = true;
-                i.escalate = true;
+                i.escalated = true;
+                i.escalation_pending = true;
                 return BatchNext::Escalate;
             }
             i.retried = true;
@@ -406,7 +415,7 @@ impl NodeExporterState {
         i.retried = false;
         i.idx += 1;
         if i.idx >= i.batches.len() {
-            i.settle_deadline = Some(now_ms + settle);
+            i.settle_deadline = Some(now_ms.saturating_add(settle));
             BatchNext::Verify
         } else {
             BatchNext::Next
@@ -420,23 +429,39 @@ impl NodeExporterState {
         }
     }
 
-    /// `ok == false` marks the incident for escalation (`needs_escalation`);
+    /// `ok == false` marks the incident for escalation (`take_escalation`);
     /// `ok == true` starts the settle timer.
     pub fn refresh_finished(&mut self, key: &str, ok: bool, now_ms: u64) {
         let settle = self.timing.settle_ms;
         if let Some(i) = self.running.get_mut(key) {
+            if i.escalated {
+                return; // already escalated (e.g. at the ceiling): nothing more
+            }
             i.refresh_done = true;
             if ok {
-                i.settle_deadline = Some(now_ms + settle);
+                i.settle_deadline = Some(now_ms.saturating_add(settle));
             } else {
-                i.escalate = true;
+                i.escalated = true;
+                i.escalation_pending = true;
             }
         }
     }
 
-    /// True once a batch failed twice or a refresh failed.
-    pub fn needs_escalation(&self, key: &str) -> bool {
-        self.running.get(key).map(|i| i.escalate).unwrap_or(false)
+    /// Edge: true exactly once after a double batch failure or a failed
+    /// refresh, then false. (The ceiling is signalled by its `Step`.)
+    pub fn take_escalation(&mut self, key: &str) -> bool {
+        match self.running.get_mut(key) {
+            Some(i) if i.escalation_pending => {
+                i.escalation_pending = false;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Level: this incident has escalated by any path.
+    pub fn is_escalated(&self, key: &str) -> bool {
+        self.running.get(key).map(|i| i.escalated).unwrap_or(false)
     }
 
     /// The re-read found the alert still open: arm the re-probe.
@@ -451,12 +476,13 @@ impl NodeExporterState {
         let ceiling = self.timing.refresh_ceiling_ms;
         let mut out = Vec::new();
         for (key, i) in self.running.iter_mut() {
-            if i.escalate {
+            if i.escalated {
                 continue;
             }
             if let Some(t) = i.refresh_started_at {
                 if !i.refresh_done && !i.ceiling_sent && now_ms.saturating_sub(t) >= ceiling {
                     i.ceiling_sent = true;
+                    i.escalated = true;
                     out.push(Step::EscalateRefreshCeiling { key: key.clone() });
                     continue;
                 }
@@ -601,13 +627,83 @@ mod tests {
         st.begin("a", "K", PathKind::Refresh, 0);
         st.refresh_started("K", &ids(&["g1"]), 0);
         st.refresh_finished("K", true, 600_000);
-        assert!(!st.needs_escalation("K"));
-        assert!(st.due(45 * 60_000 + 1).contains(&Step::ReReadAlert { key: "K".into() }));
+        assert!(!st.is_escalated("K"));
+        assert!(st.due(600_000 + 720_000 - 1).is_empty());
+        assert_eq!(
+            st.due(600_000 + 720_000),
+            vec![Step::ReReadAlert { key: "K".into() }]
+        );
         let mut st = NodeExporterState::new(timing());
         st.begin("a", "K", PathKind::Refresh, 0);
         st.refresh_started("K", &ids(&["g1"]), 0);
         st.refresh_finished("K", false, 5);
-        assert!(st.needs_escalation("K"));
+        assert!(st.take_escalation("K"));
+        assert!(!st.take_escalation("K"));
+    }
+
+    fn at_ceiling() -> NodeExporterState {
+        let mut st = NodeExporterState::new(timing());
+        st.begin("a", "K", PathKind::Refresh, 0);
+        st.refresh_started("K", &ids(&["g1"]), 0);
+        assert_eq!(st.due(45 * 60_000).len(), 1);
+        st
+    }
+
+    #[test]
+    fn ceiling_then_a_late_failed_refresh_does_not_escalate_again() {
+        let mut st = at_ceiling();
+        st.refresh_finished("K", false, 46 * 60_000);
+        assert!(!st.take_escalation("K"));
+        assert!(st.due(10_000_000).is_empty());
+    }
+
+    #[test]
+    fn ceiling_then_a_late_ok_refresh_starts_no_settle_and_no_step() {
+        let mut st = at_ceiling();
+        st.refresh_finished("K", true, 46 * 60_000);
+        assert!(!st.take_escalation("K"));
+        assert!(st.due(100_000_000).is_empty());
+    }
+
+    #[test]
+    fn double_batch_failure_escalates_exactly_once() {
+        let mut st = NodeExporterState::new(timing());
+        st.begin("a", "K", PathKind::Playbook, 0);
+        st.set_unhealthy("K", &ids(&["i-1"]));
+        st.next_batch("K");
+        st.batch_done("K", false, 1);
+        st.next_batch("K");
+        assert_eq!(st.batch_done("K", false, 2), BatchNext::Escalate);
+        assert!(st.take_escalation("K"));
+        assert!(!st.take_escalation("K"));
+        assert!(st.due(100_000_000).is_empty());
+    }
+
+    #[test]
+    fn a_successful_retry_leaves_the_next_batch_its_own_retry() {
+        let mut st = NodeExporterState::new(timing());
+        st.begin("a", "K", PathKind::Playbook, 0);
+        st.set_unhealthy("K", &ids(&["i-1", "i-2", "i-3", "i-4"]));
+        st.next_batch("K");
+        assert_eq!(st.batch_done("K", false, 1), BatchNext::Retry);
+        st.next_batch("K");
+        assert_eq!(st.batch_done("K", true, 2), BatchNext::Next);
+        st.next_batch("K");
+        assert_eq!(st.batch_done("K", false, 3), BatchNext::Retry);
+    }
+
+    #[test]
+    fn reprobe_waits_for_alert_still_open_and_duplicates_do_not_shift_deadlines() {
+        let mut st = NodeExporterState::new(timing());
+        st.begin("a", "K", PathKind::Playbook, 0);
+        st.set_unhealthy("K", &ids(&["i-1"]));
+        st.next_batch("K");
+        st.batch_done("K", true, 1_000);
+        st.begin("dup", "K", PathKind::Playbook, 500_000);
+        let t = 1_000 + 12 * 60_000;
+        assert!(st.due(t - 1).is_empty());
+        assert_eq!(st.due(t), vec![Step::ReReadAlert { key: "K".into() }]);
+        assert!(st.due(t + 1).is_empty(), "no ReProbe before alert_still_open");
     }
 
     #[test]
