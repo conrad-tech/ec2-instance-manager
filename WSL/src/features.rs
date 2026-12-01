@@ -110,6 +110,9 @@ pub struct Features {
     /// tunable.
     pub instance_age: InstanceAgeFeature,
     pub grafana: GrafanaFeature,
+    /// Node-exporter watcher: acknowledge, fix node_exporter on the node,
+    /// refresh dependents, escalate.
+    pub node_exporter_fix: NodeExporterFixFeature,
     /// Disk-utilization watcher: acknowledge, grow the volume, wait.
     pub disk_grow: DiskGrowFeature,
     /// Start / Stop / Restart from the Inventory right-click menu: who may
@@ -1398,6 +1401,67 @@ impl GrafanaFeature {
     }
 }
 
+/// The `node_exporter_fix` section of `assets/features.json`.
+///
+/// Gates the node-exporter watcher for `Cassandra-Missing-Node-Exporter-Info`
+/// alerts. Ships disabled with an empty allow-list and needs both; `"*"` is
+/// deliberately not honoured.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct NodeExporterFixFeature {
+    /// Master switch. Off in the shipped file.
+    pub enabled: bool,
+    /// OS usernames permitted to run it. `"*"` is NOT honoured.
+    pub allowed_users: Vec<String>,
+    /// Case-insensitive substrings of the alert title. Blank matches nothing.
+    pub title_contains: Vec<String>,
+    /// Application names whose nodes get a refresh.
+    pub refresh_applications: Vec<String>,
+    pub batch_size: usize,
+    pub settle_mins: u64,
+    pub occurrence_window_mins: u64,
+    pub max_occurrences: usize,
+    pub refresh_max_occurrences: usize,
+    pub refresh_ceiling_mins: u64,
+    pub metrics_fresh_mins: u64,
+    pub node_exporter_version: String,
+    pub poll_secs: u64,
+    pub fetch_count: u32,
+}
+
+impl Default for NodeExporterFixFeature {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allowed_users: Vec::new(),
+            title_contains: Vec::new(),
+            refresh_applications: Vec::new(),
+            batch_size: 5,
+            settle_mins: 12,
+            occurrence_window_mins: 1440,
+            max_occurrences: 2,
+            refresh_max_occurrences: 1,
+            refresh_ceiling_mins: 45,
+            metrics_fresh_mins: 10,
+            node_exporter_version: "1.6.1".to_string(),
+            poll_secs: 30,
+            fetch_count: 10,
+        }
+    }
+}
+
+impl NodeExporterFixFeature {
+    /// True when `user` is on `allowed_users`, enabled or not.
+    pub fn is_listed_user(&self, user: &str) -> bool {
+        names_user(&self.allowed_users, user)
+    }
+
+    /// True when `user` may run the watcher. `"*"` does not match.
+    pub fn is_allowed_user(&self, user: &str) -> bool {
+        self.enabled && names_user(&self.allowed_users, user)
+    }
+}
+
 /// The `disk_grow` section of `assets/features.json`.
 ///
 /// Gates the disk-utilization watcher: on call only, it acknowledges a disk
@@ -1896,6 +1960,7 @@ impl Default for Features {
             // allowed, no application named.
             instance_age: InstanceAgeFeature::default(),
             grafana: GrafanaFeature::default(),
+            node_exporter_fix: NodeExporterFixFeature::default(),
             disk_grow: DiskGrowFeature::default(),
             // Derived Default: `enabled` false and an empty allow-list. Both
             // are required by the gate, so a features.json nobody can parse
@@ -2052,6 +2117,11 @@ impl Features {
     /// other watchers' gates.
     pub fn grafana_enabled_for(&self, user: &str) -> bool {
         self.grafana.is_allowed_user(user)
+    }
+
+    /// True when the node-exporter watcher may run for `user`.
+    pub fn node_exporter_fix_enabled_for(&self, user: &str) -> bool {
+        self.node_exporter_fix.is_allowed_user(user)
     }
 
     /// True when the disk-utilization watcher may run for `user`.
@@ -3906,6 +3976,72 @@ mod grafana_feature_tests {
         ] {
             assert!(titles.iter().any(|t| t == want), "missing {want}");
         }
+    }
+}
+
+#[cfg(test)]
+mod node_exporter_fix_feature_tests {
+    use super::*;
+
+    #[test]
+    fn node_exporter_fix_ships_closed() {
+        let f: Features =
+            serde_json::from_str(include_str!("../assets/features.json")).expect("parses");
+        let c = &f.node_exporter_fix;
+        assert!(!c.enabled);
+        assert!(c.allowed_users.is_empty());
+        assert_eq!(c.title_contains, vec!["Cassandra-Missing-Node-Exporter-Info"]);
+        assert_eq!(c.refresh_applications, vec!["Grafana", "Prometheus", "UAA", "UserManager"]);
+        assert_eq!(c.batch_size, 5);
+        assert_eq!(c.settle_mins, 12);
+        assert_eq!(c.occurrence_window_mins, 1440);
+        assert_eq!(c.max_occurrences, 2);
+        assert_eq!(c.refresh_max_occurrences, 1);
+        assert_eq!(c.refresh_ceiling_mins, 45);
+        assert_eq!(c.metrics_fresh_mins, 10);
+        assert_eq!(c.node_exporter_version, "1.6.1");
+        assert_eq!(c.poll_secs, 30);
+        assert_eq!(c.fetch_count, 10);
+        assert!(!f.node_exporter_fix_enabled_for("bconrad"));
+    }
+
+    #[test]
+    fn node_exporter_fix_wildcard_is_not_honoured() {
+        let c = NodeExporterFixFeature {
+            enabled: true,
+            allowed_users: vec!["*".to_string()],
+            ..Default::default()
+        };
+        assert!(!c.is_allowed_user("bconrad"));
+        assert!(!c.is_listed_user("bconrad"));
+    }
+
+    #[test]
+    fn node_exporter_fix_gate_needs_both_keys() {
+        let mut c = NodeExporterFixFeature {
+            allowed_users: vec!["bconrad".to_string()],
+            ..Default::default()
+        };
+        assert!(c.is_listed_user("bconrad"));
+        assert!(!c.is_allowed_user("bconrad"));
+        c.enabled = true;
+        assert!(c.is_allowed_user("BCONRAD"));
+        assert!(!c.is_allowed_user("other"));
+        assert!(!c.is_allowed_user(""));
+        let off = NodeExporterFixFeature { enabled: true, ..Default::default() };
+        assert!(!off.is_allowed_user("bconrad"));
+        let f = Features { node_exporter_fix: c, ..Default::default() };
+        assert!(f.node_exporter_fix_enabled_for("bconrad"));
+    }
+
+    #[test]
+    fn node_exporter_fix_defaults_when_section_missing() {
+        let f: Features = serde_json::from_str("{}").expect("parses");
+        let c = &f.node_exporter_fix;
+        assert!(!c.enabled);
+        assert!(c.allowed_users.is_empty());
+        assert_eq!(c.batch_size, 5);
+        assert!(!f.node_exporter_fix_enabled_for("bconrad"));
     }
 }
 
