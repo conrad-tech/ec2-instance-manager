@@ -2214,7 +2214,9 @@ counts as off call. Spec:
   only (never `BatchNext::Escalate`'s value); the refresh ceiling ->
   `Step::EscalateRefreshCeiling` only; settle-end still-open and re-probe
   unhealthy -> the caller escalates itself. Every escalation is
-  `escalate_by_assigning`, at most once per incident, never retried.
+  `escalate_by_assigning`, **at most once per ALERT**, never retried: the
+  owning alert once per incident, and each still-open duplicate once, on its
+  own, when the incident ends.
 - **Batch replies are matched by generation.** Each `DeployBatch` carries a
   per-dispatch `generation`, echoed in `BatchDone`; `ne_route_reply` accepts
   only the incident's outstanding one. An incident that ends with a batch
@@ -2237,7 +2239,10 @@ counts as off call. Spec:
   Agent Info claims `instance:<id>` for every host it will touch (per-host
   agent workers and the ansible run alike) and `node_exporter:<ENV|app>` for
   each whole application group, all or nothing (`claim_manual_hosts`), and
-  refuses naming the host or group the watcher holds; the watcher's claims
+  refuses naming the host or group the watcher holds. One run claims a host
+  once: a combined agent + node-exporter run shares its agent workers' guards
+  with its node half (`claim_manual_hosts_sharing`, `Arc` guards released when
+  the last holder ends) instead of refusing itself; the watcher's claims
   likewise make it skip a host or key a manual run holds. Claims are released
   when the worker / run ends. A group's hosts come from the loaded inventory.
 - **Replies before the backstop.** Queued deploy replies are routed before the

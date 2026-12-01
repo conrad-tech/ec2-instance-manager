@@ -2386,7 +2386,7 @@ mod gui {
         last_output_at: Instant,
         /// The hosts and groups claimed in the shared in-flight set; released
         /// when the run ends and this is dropped.
-        _claims: Vec<InFlightGuard>,
+        _claims: Vec<Arc<InFlightGuard>>,
     }
 
     /// One playbook run within an [`AgentRemNodeRun`].
@@ -2868,7 +2868,8 @@ mod gui {
         poll: Duration,
         /// `instance:<id>` in the shared in-flight set, held for the worker's
         /// life so the node-exporter watcher cannot touch this host meanwhile.
-        _claims: Vec<InFlightGuard>,
+        /// Shared (`Arc`) with the same run's node-exporter half.
+        _claims: Vec<Arc<InFlightGuard>>,
     }
 
     /// One `get-command-invocation`: `(status, stdout, stderr)`.
@@ -29036,6 +29037,8 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 ),
             );
             let hosts = if dlg.agents.is_empty() { Vec::new() } else { hosts };
+            // This run's own host claims, shared with its node-exporter half.
+            let mut held: HashMap<String, Arc<InFlightGuard>> = HashMap::new();
             for cand in hosts {
                 let label = cand.label();
                 let tag = format!("{} ({})", cand.id, cand.env_label);
@@ -29058,8 +29061,18 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     continue;
                 }
                 let aws = aws.expect("checked above");
-                let claims = match claim_manual_hosts(&self.reaper_in_flight, std::slice::from_ref(&cand.id), &[]) {
-                    Ok(g) => g,
+                let claims = match claim_manual_hosts_sharing(
+                    &self.reaper_in_flight,
+                    std::slice::from_ref(&cand.id),
+                    &[],
+                    &held,
+                ) {
+                    Ok(g) => {
+                        for c in &g {
+                            held.insert(cand.id.clone(), Arc::clone(c));
+                        }
+                        g
+                    }
                     Err(why) => {
                         self.log_agent_remediation(LogLevel::Error, format!("{tag}: not started - {why}"));
                         dlg.results.push(AgentRemResult {
@@ -29093,7 +29106,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 std::thread::spawn(move || run_agent_remediation_host(job, tx, egui_ctx));
             }
             if let Some(plan) = node {
-                self.start_agent_rem_node_run(dlg, run_id, plan);
+                self.start_agent_rem_node_run(dlg, run_id, plan, &held);
             }
             // Every host refused (and no node run): nothing is running, so
             // nothing will ever send a result to clear the chip.
@@ -29132,6 +29145,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             dlg: &mut AgentRemDialog,
             run_id: u64,
             plan: AgentRemNodePlan,
+            held: &HashMap<String, Arc<InFlightGuard>>,
         ) {
             use ec2_manager::ansible_deploy as ad;
             let rows: Vec<(&'static str, String)> = plan
@@ -29159,9 +29173,15 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 self.agent_rem_node_failed(dlg, &rows, why);
                 return;
             }
-            // Never at the same time as the node-exporter watcher on the
-            // same hosts or application group.
-            let claims = match claim_manual_hosts(&self.reaper_in_flight, &plan.claim_ids, &plan.claim_keys) {
+            // Never at the same time as the node-exporter watcher (or another
+            // run) on the same hosts or application group. Hosts this run's
+            // own agent workers hold are shared, not claimed twice.
+            let claims = match claim_manual_hosts_sharing(
+                &self.reaper_in_flight,
+                &plan.claim_ids,
+                &plan.claim_keys,
+                held,
+            ) {
                 Ok(g) => g,
                 Err(why) => {
                     self.agent_rem_node_failed(dlg, &rows, why);
@@ -55291,16 +55311,37 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
     /// (`instance:<id>`) and every whole application group (`node_exporter:
     /// <ENV|app>`) in the shared in-flight set, all or nothing, so it and
     /// the node-exporter watcher never run on the same hosts at once. `Err`
-    /// names the first one already held.
+    /// names the first one already held. (Production code uses the sharing
+    /// form below; this is the same thing for a run with nothing held yet.)
+    #[cfg(test)]
     fn claim_manual_hosts(
         set: &ReaperInFlight,
         ids: &[String],
         app_keys: &[String],
-    ) -> std::result::Result<Vec<InFlightGuard>, String> {
-        let mut guards = Vec::new();
+    ) -> std::result::Result<Vec<Arc<InFlightGuard>>, String> {
+        claim_manual_hosts_sharing(set, ids, app_keys, &HashMap::new())
+    }
+
+    /// As [`claim_manual_hosts`], for the second half of one run: an id this
+    /// same run already holds (`held`, its agent workers' claims) is shared
+    /// (the guard's `Arc` is cloned), never claimed again, so a combined
+    /// agent + node-exporter run on the same hosts does not refuse itself.
+    /// Every other id and every key is claimed fresh, all or nothing; a
+    /// shared guard lives until the last holder (worker or node run) drops it.
+    fn claim_manual_hosts_sharing(
+        set: &ReaperInFlight,
+        ids: &[String],
+        app_keys: &[String],
+        held: &HashMap<String, Arc<InFlightGuard>>,
+    ) -> std::result::Result<Vec<Arc<InFlightGuard>>, String> {
+        let mut guards: Vec<Arc<InFlightGuard>> = Vec::new();
         for id in ids {
+            if let Some(g) = held.get(id) {
+                guards.push(Arc::clone(g));
+                continue;
+            }
             match claim_in_flight(set, &format!("instance:{id}")) {
-                Some(g) => guards.push(g),
+                Some(g) => guards.push(Arc::new(g)),
                 None => {
                     return Err(format!(
                         "{id} is being worked on by the node-exporter watcher (or another run)"
@@ -55310,7 +55351,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         }
         for key in app_keys {
             match claim_in_flight(set, &format!("node_exporter:{key}")) {
-                Some(g) => guards.push(g),
+                Some(g) => guards.push(Arc::new(g)),
                 None => {
                     return Err(format!(
                         "the node-exporter watcher is handling {key}; try again when it is done"
@@ -85564,8 +85605,8 @@ fed_expire = 4000000000
             drop(held);
             let whole = include_str!("ec2_manager_gui.rs");
             let src = &whole[..whole.find("    mod tests {").expect("the test module")];
-            assert!(method_body(src, "fn start_agent_rem_run(").contains("claim_manual_hosts("));
-            assert!(method_body(src, "fn start_agent_rem_node_run(").contains("claim_manual_hosts("));
+            assert!(method_body(src, "fn start_agent_rem_run(").contains("claim_manual_hosts_sharing("));
+            assert!(method_body(src, "fn start_agent_rem_node_run(").contains("claim_manual_hosts_sharing("));
             assert!(!src.contains("a manual run on\n"), "the old false comment is gone");
         }
 
@@ -85650,6 +85691,48 @@ fed_expire = 4000000000
             let drain = body.find("for reply in replies.drain(..)").unwrap();
             let lost = body.find("ne_batch_lost(").unwrap();
             assert!(drain < lost, "replies are routed first");
+        }
+
+
+        #[test]
+        fn a_combined_manual_run_claims_each_host_once() {
+            let set: ReaperInFlight = Arc::new(Mutex::new(HashSet::new()));
+            let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+            // agent half: per host, as before
+            let mut held: HashMap<String, Arc<InFlightGuard>> = HashMap::new();
+            for id in ["i-1", "i-2"] {
+                let g = claim_manual_hosts_sharing(&set, &ids(&[id]), &[], &held).expect("agent claim");
+                held.insert(id.to_string(), Arc::clone(&g[0]));
+            }
+            // node half on the same hosts plus one more: no self-conflict
+            let node = claim_manual_hosts_sharing(&set, &ids(&["i-1", "i-2", "i-3"]), &["DEV1|cassandra".to_string()], &held)
+                .expect("the run's own hosts are not a conflict");
+            // the agent workers end; the node run still holds every host
+            drop(held);
+            for id in ["instance:i-1", "instance:i-2", "instance:i-3", "node_exporter:DEV1|cassandra"] {
+                assert!(claim_in_flight(&set, id).is_none(), "{id} still held by the node run");
+            }
+            drop(node);
+            for id in ["instance:i-1", "instance:i-2", "instance:i-3", "node_exporter:DEV1|cassandra"] {
+                assert!(claim_in_flight(&set, id).is_some(), "{id} released with the run");
+            }
+            // an external holder (the watcher) still refuses, naming the host,
+            // and nothing is left half-claimed
+            let watcher = claim_in_flight(&set, "instance:i-2").unwrap();
+            let mut held: HashMap<String, Arc<InFlightGuard>> = HashMap::new();
+            let g = claim_manual_hosts_sharing(&set, &ids(&["i-1"]), &[], &held).unwrap();
+            held.insert("i-1".to_string(), Arc::clone(&g[0]));
+            let err = claim_manual_hosts_sharing(&set, &ids(&["i-1", "i-3", "i-2"]), &[], &held).err().unwrap();
+            assert!(err.contains("i-2") && err.contains("node-exporter watcher"), "{err}");
+            assert!(claim_in_flight(&set, "instance:i-3").is_some(), "all or nothing");
+            drop(watcher);
+            // agent-only / node-only: an empty `held` is the old behaviour
+            let only = claim_manual_hosts(&set, &ids(&["i-9"]), &[]).unwrap();
+            assert!(claim_manual_hosts(&set, &ids(&["i-9"]), &[]).is_err(), "another run holds it");
+            drop(only);
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            assert!(method_body(src, "fn start_agent_rem_node_run(").contains("claim_manual_hosts_sharing("));
         }
 
     }
