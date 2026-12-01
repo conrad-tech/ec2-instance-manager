@@ -221,9 +221,403 @@ pub fn parse_probe(output: &str) -> Health {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Incident state machine (pure: every clock is a `now_ms` parameter)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct Timing {
+    pub settle_ms: u64,
+    pub refresh_ceiling_ms: u64,
+    pub batch_size: usize,
+    pub window_ms: u64,
+    pub max_playbook: usize,
+    pub max_refresh: usize,
+}
+
+impl Timing {
+    pub fn from_feature(f: &NodeExporterFixFeature) -> Self {
+        Timing {
+            settle_ms: f.settle_mins * 60_000,
+            refresh_ceiling_ms: f.refresh_ceiling_mins * 60_000,
+            batch_size: f.batch_size,
+            window_ms: f.occurrence_window_mins * 60_000,
+            max_playbook: f.max_occurrences,
+            max_refresh: f.refresh_max_occurrences,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Begin {
+    Started,
+    /// Another alert for an incident already running; not counted.
+    Duplicate,
+    /// Over the per-window cap; nothing recorded, nothing to do.
+    LeaveAlone,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchNext {
+    Next,
+    Retry,
+    Verify,
+    Escalate,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    ReReadAlert { key: String },
+    ReProbe { key: String, ids: Vec<String> },
+    EscalateRefreshCeiling { key: String },
+}
+
+#[derive(Debug)]
+struct Incident {
+    alert_id: String,
+    duplicates: Vec<String>,
+    batches: Vec<Vec<String>>,
+    idx: usize,
+    retried: bool,
+    dropped: bool,
+    fixed: Vec<String>,
+    settle_deadline: Option<u64>,
+    reread_sent: bool,
+    reprobe_armed: bool,
+    reprobe_sent: bool,
+    refresh_started_at: Option<u64>,
+    refresh_done: bool,
+    ceiling_sent: bool,
+    escalate: bool,
+}
+
+#[derive(Debug)]
+pub struct NodeExporterState {
+    timing: Timing,
+    occ: Occurrences,
+    running: std::collections::BTreeMap<String, Incident>,
+}
+
+impl NodeExporterState {
+    pub fn new(timing: Timing) -> Self {
+        Self { timing, occ: Occurrences::default(), running: Default::default() }
+    }
+
+    pub fn is_running(&self, key: &str) -> bool {
+        self.running.contains_key(key)
+    }
+
+    /// Alert ids that arrived while the incident ran (acknowledged, not counted).
+    pub fn duplicate_alert_ids(&self, key: &str) -> Vec<String> {
+        self.running.get(key).map(|i| i.duplicates.clone()).unwrap_or_default()
+    }
+
+    pub fn begin(&mut self, alert_id: &str, key: &str, path: PathKind, now_ms: u64) -> Begin {
+        if let Some(inc) = self.running.get_mut(key) {
+            inc.duplicates.push(alert_id.to_string());
+            return Begin::Duplicate;
+        }
+        let max = match path {
+            PathKind::Playbook => self.timing.max_playbook,
+            PathKind::Refresh => self.timing.max_refresh,
+        };
+        match self.occ.admit(key, now_ms, max, self.timing.window_ms) {
+            Admit::LeaveAlone => Begin::LeaveAlone,
+            Admit::Accept => {
+                self.running.insert(
+                    key.to_string(),
+                    Incident {
+                        alert_id: alert_id.to_string(),
+                        duplicates: Vec::new(),
+                        batches: Vec::new(),
+                        idx: 0,
+                        retried: false,
+                        dropped: false,
+                        fixed: Vec::new(),
+                        settle_deadline: None,
+                        reread_sent: false,
+                        reprobe_armed: false,
+                        reprobe_sent: false,
+                        refresh_started_at: None,
+                        refresh_done: false,
+                        ceiling_sent: false,
+                        escalate: false,
+                    },
+                );
+                Begin::Started
+            }
+        }
+    }
+
+    /// The owning alert id of a running incident.
+    pub fn owner(&self, key: &str) -> Option<&str> {
+        self.running.get(key).map(|i| i.alert_id.as_str())
+    }
+
+    /// Splits the unhealthy ids into batches. With an empty set there is
+    /// nothing to deploy; the caller then calls `start_settle`.
+    pub fn set_unhealthy(&mut self, key: &str, ids: &[String]) {
+        let size = self.timing.batch_size;
+        if let Some(i) = self.running.get_mut(key) {
+            i.batches = batches(ids, size);
+            i.idx = 0;
+            i.retried = false;
+            i.dropped = false;
+        }
+    }
+
+    /// Starts the settle wait with no deployment (all hosts were healthy).
+    pub fn start_settle(&mut self, key: &str, now_ms: u64) {
+        let settle = self.timing.settle_ms;
+        if let Some(i) = self.running.get_mut(key) {
+            i.settle_deadline = Some(now_ms + settle);
+        }
+    }
+
+    /// The batch to deploy now (the same one again after a `Retry`).
+    pub fn next_batch(&mut self, key: &str) -> Option<Vec<String>> {
+        let i = self.running.get_mut(key)?;
+        if i.dropped {
+            return None;
+        }
+        let b = i.batches.get(i.idx)?.clone();
+        for id in &b {
+            if !i.fixed.contains(id) {
+                i.fixed.push(id.clone());
+            }
+        }
+        Some(b)
+    }
+
+    pub fn batch_done(&mut self, key: &str, clean: bool, now_ms: u64) -> BatchNext {
+        let settle = self.timing.settle_ms;
+        let Some(i) = self.running.get_mut(key) else {
+            return BatchNext::Escalate;
+        };
+        if !clean {
+            if i.retried {
+                i.dropped = true;
+                i.escalate = true;
+                return BatchNext::Escalate;
+            }
+            i.retried = true;
+            return BatchNext::Retry;
+        }
+        i.retried = false;
+        i.idx += 1;
+        if i.idx >= i.batches.len() {
+            i.settle_deadline = Some(now_ms + settle);
+            BatchNext::Verify
+        } else {
+            BatchNext::Next
+        }
+    }
+
+    pub fn refresh_started(&mut self, key: &str, groups: &[String], now_ms: u64) {
+        if let Some(i) = self.running.get_mut(key) {
+            i.refresh_started_at = Some(now_ms);
+            i.fixed = groups.to_vec();
+        }
+    }
+
+    /// `ok == false` marks the incident for escalation (`needs_escalation`);
+    /// `ok == true` starts the settle timer.
+    pub fn refresh_finished(&mut self, key: &str, ok: bool, now_ms: u64) {
+        let settle = self.timing.settle_ms;
+        if let Some(i) = self.running.get_mut(key) {
+            i.refresh_done = true;
+            if ok {
+                i.settle_deadline = Some(now_ms + settle);
+            } else {
+                i.escalate = true;
+            }
+        }
+    }
+
+    /// True once a batch failed twice or a refresh failed.
+    pub fn needs_escalation(&self, key: &str) -> bool {
+        self.running.get(key).map(|i| i.escalate).unwrap_or(false)
+    }
+
+    /// The re-read found the alert still open: arm the re-probe.
+    pub fn alert_still_open(&mut self, key: &str) {
+        if let Some(i) = self.running.get_mut(key) {
+            i.reprobe_armed = true;
+        }
+    }
+
+    /// Steps now due, each returned once.
+    pub fn due(&mut self, now_ms: u64) -> Vec<Step> {
+        let ceiling = self.timing.refresh_ceiling_ms;
+        let mut out = Vec::new();
+        for (key, i) in self.running.iter_mut() {
+            if i.escalate {
+                continue;
+            }
+            if let Some(t) = i.refresh_started_at {
+                if !i.refresh_done && !i.ceiling_sent && now_ms.saturating_sub(t) >= ceiling {
+                    i.ceiling_sent = true;
+                    out.push(Step::EscalateRefreshCeiling { key: key.clone() });
+                    continue;
+                }
+            }
+            if let Some(d) = i.settle_deadline {
+                if !i.reread_sent && now_ms >= d {
+                    i.reread_sent = true;
+                    out.push(Step::ReReadAlert { key: key.clone() });
+                    continue;
+                }
+            }
+            if i.reprobe_armed && !i.reprobe_sent {
+                i.reprobe_sent = true;
+                out.push(Step::ReProbe { key: key.clone(), ids: i.fixed.clone() });
+            }
+        }
+        out
+    }
+
+    /// Frees the key; occurrence history is kept.
+    pub fn finish(&mut self, key: &str) {
+        self.running.remove(key);
+    }
+
+    pub fn fixed_ids(&self, key: &str) -> Vec<String> {
+        self.running.get(key).map(|i| i.fixed.clone()).unwrap_or_default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- incident state machine ----
+    fn timing() -> Timing {
+        Timing {
+            settle_ms: 12 * 60_000,
+            refresh_ceiling_ms: 45 * 60_000,
+            batch_size: 2,
+            window_ms: 24 * H,
+            max_playbook: 2,
+            max_refresh: 1,
+        }
+    }
+    fn ids(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_duplicate_while_running_is_not_counted() {
+        let mut st = NodeExporterState::new(timing());
+        assert_eq!(st.begin("a1", "DEV1|x", PathKind::Playbook, 0), Begin::Started);
+        assert_eq!(st.begin("a2", "DEV1|x", PathKind::Playbook, 1), Begin::Duplicate);
+        assert_eq!(st.begin("a3", "DEV1|x", PathKind::Playbook, 2), Begin::Duplicate);
+        assert_eq!(st.duplicate_alert_ids("DEV1|x"), ids(&["a2", "a3"]));
+        st.finish("DEV1|x");
+        // only one start was recorded, so a second is still accepted
+        assert_eq!(st.begin("a4", "DEV1|x", PathKind::Playbook, 3), Begin::Started);
+    }
+
+    #[test]
+    fn third_playbook_incident_is_left_alone_and_second_refresh_incident_is_left_alone() {
+        let mut st = NodeExporterState::new(timing());
+        for i in 0..2 {
+            assert_eq!(st.begin("a", "P|app", PathKind::Playbook, i), Begin::Started);
+            st.finish("P|app");
+        }
+        assert_eq!(st.begin("a", "P|app", PathKind::Playbook, 5), Begin::LeaveAlone);
+        assert_eq!(st.begin("r", "P|grafana", PathKind::Refresh, 0), Begin::Started);
+        st.finish("P|grafana");
+        assert_eq!(st.begin("r", "P|grafana", PathKind::Refresh, 9), Begin::LeaveAlone);
+        // a left-alone alert starts nothing
+        assert!(st.next_batch("P|grafana").is_none());
+    }
+
+    #[test]
+    fn a_failed_batch_retries_once_then_escalates_and_stops_remaining_batches() {
+        let mut st = NodeExporterState::new(timing());
+        st.begin("a", "K", PathKind::Playbook, 0);
+        st.set_unhealthy("K", &ids(&["i-5", "i-1", "i-3", "i-2", "i-4"]));
+        assert_eq!(st.next_batch("K"), Some(ids(&["i-1", "i-2"])));
+        assert_eq!(st.batch_done("K", false, 10), BatchNext::Retry);
+        assert_eq!(st.next_batch("K"), Some(ids(&["i-1", "i-2"])));
+        assert_eq!(st.batch_done("K", false, 20), BatchNext::Escalate);
+        assert!(st.next_batch("K").is_none());
+        assert!(st.due(10_000_000).is_empty());
+    }
+
+    #[test]
+    fn a_clean_run_starts_the_twelve_minute_settle_at_the_last_batch() {
+        let mut st = NodeExporterState::new(timing());
+        st.begin("a", "K", PathKind::Playbook, 0);
+        st.set_unhealthy("K", &ids(&["i-1", "i-2", "i-3"]));
+        assert!(st.next_batch("K").is_some());
+        assert_eq!(st.batch_done("K", true, 1_000), BatchNext::Next);
+        assert!(st.next_batch("K").is_some());
+        // a retry that passes counts as clean
+        assert_eq!(st.batch_done("K", false, 2_000), BatchNext::Retry);
+        assert!(st.next_batch("K").is_some());
+        assert_eq!(st.batch_done("K", true, 100_000), BatchNext::Verify);
+        assert!(st.due(100_000 + 12 * 60_000 - 1).is_empty());
+        assert_eq!(
+            st.due(100_000 + 12 * 60_000),
+            vec![Step::ReReadAlert { key: "K".into() }]
+        );
+        assert!(st.due(100_000 + 13 * 60_000).is_empty(), "returned once");
+    }
+
+    #[test]
+    fn the_reprobe_covers_only_the_fixed_hosts() {
+        let mut st = NodeExporterState::new(timing());
+        st.begin("a", "K", PathKind::Playbook, 0);
+        st.set_unhealthy("K", &ids(&["i-1", "i-2", "i-3"]));
+        st.next_batch("K");
+        st.batch_done("K", true, 1);
+        st.next_batch("K");
+        st.batch_done("K", true, 2);
+        assert_eq!(st.fixed_ids("K"), ids(&["i-1", "i-2", "i-3"]));
+        let t = 2 + 12 * 60_000;
+        assert_eq!(st.due(t).len(), 1);
+        st.alert_still_open("K");
+        assert_eq!(
+            st.due(t + 1),
+            vec![Step::ReProbe { key: "K".into(), ids: ids(&["i-1", "i-2", "i-3"]) }]
+        );
+        assert!(st.due(t + 2).is_empty());
+    }
+
+    #[test]
+    fn a_refresh_that_never_finishes_escalates_at_the_ceiling() {
+        let mut st = NodeExporterState::new(timing());
+        st.begin("a", "K", PathKind::Refresh, 0);
+        st.refresh_started("K", &ids(&["g1"]), 1_000);
+        assert!(st.due(1_000 + 45 * 60_000 - 1).is_empty());
+        assert_eq!(
+            st.due(1_000 + 45 * 60_000),
+            vec![Step::EscalateRefreshCeiling { key: "K".into() }]
+        );
+        assert!(st.due(1_000 + 46 * 60_000).is_empty());
+        // a finished refresh settles instead, and a failed one needs escalation
+        let mut st = NodeExporterState::new(timing());
+        st.begin("a", "K", PathKind::Refresh, 0);
+        st.refresh_started("K", &ids(&["g1"]), 0);
+        st.refresh_finished("K", true, 600_000);
+        assert!(!st.needs_escalation("K"));
+        assert!(st.due(45 * 60_000 + 1).contains(&Step::ReReadAlert { key: "K".into() }));
+        let mut st = NodeExporterState::new(timing());
+        st.begin("a", "K", PathKind::Refresh, 0);
+        st.refresh_started("K", &ids(&["g1"]), 0);
+        st.refresh_finished("K", false, 5);
+        assert!(st.needs_escalation("K"));
+    }
+
+    #[test]
+    fn finish_frees_the_key_but_keeps_the_occurrence_history() {
+        let mut st = NodeExporterState::new(timing());
+        st.begin("a", "K", PathKind::Refresh, 0);
+        st.finish("K");
+        assert!(!st.is_running("K"));
+        assert_eq!(st.begin("a", "K", PathKind::Refresh, 10), Begin::LeaveAlone);
+    }
 
     const H: u64 = 3_600_000;
 
