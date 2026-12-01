@@ -244,7 +244,7 @@ fn run_line(req: &DeployRequest, nonce: &str, last: bool) -> Result<String, Stri
     };
     let host_var = takes_host_var(&req.playbook);
     let mut cmd = format!(
-        "ANSIBLE_NOCOLOR=1 ansible-playbook {} -i \"$INV\" -u {TARGET_SSH_USER} \
+        "ansible-playbook {} -i \"$INV\" -u {TARGET_SSH_USER} \
          --private-key={key}",
         req.playbook,
     );
@@ -568,7 +568,7 @@ mod tests {
     fn the_run_line_is_the_command_the_runbook_uses() {
         let run = &steps(&req(), "abc").unwrap()[3];
         assert!(run.contains("cd '/efs/home/first.last/CatalystDevOps/ansible' &&"));
-        assert!(run.contains("ANSIBLE_NOCOLOR=1 ansible-playbook deploy_node_exporter.yaml -i \"$INV\" -u ec2-user"));
+        assert!(run.contains("ansible-playbook deploy_node_exporter.yaml -i \"$INV\" -u ec2-user"));
         assert!(run.contains("--private-key='/efs/home/first.last/.ssh/nv-ucd-ci-catalyst.pem'"));
         assert!(run.contains("-e host=cassandra"));
         assert!(run.contains("--limit \"ip-10-255-211-39.ec2.internal,ip-10-255-214-88.ec2.internal\""));

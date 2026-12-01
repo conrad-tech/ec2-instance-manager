@@ -16571,7 +16571,31 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         }
 
         fn apply_filters(&mut self) {
-            let (includes, excludes) = search_terms_from_rules(&self.search_rules);
+            let (mut includes, excludes) = search_terms_from_rules(&self.search_rules);
+            let all_instances = self.instance_pool();
+
+            // A plain include term that is exactly an environment name (an
+            // `mmodal_env` value in the pool) filters on that environment, not
+            // on the letters. As text, `ct` matches any tag holding those two
+            // letters (`ProductOwnerEmail`), so it let every environment
+            // through. Anything that is not exactly an environment stays a
+            // substring search.
+            let env_names: std::collections::HashSet<String> = all_instances
+                .iter()
+                .filter_map(instance_env)
+                .map(|e| e.to_ascii_lowercase())
+                .collect();
+            let mut env_terms: Vec<String> = Vec::new();
+            includes.retain(|t| {
+                let lower = t.trim().to_ascii_lowercase();
+                if env_names.contains(&lower) {
+                    env_terms.push(lower);
+                    false
+                } else {
+                    true
+                }
+            });
+
             let filters = Filters {
                 includes,
                 excludes,
@@ -16579,9 +16603,13 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 only_ssm_managed: self.only_ssm,
             };
 
-            let all_instances = self.instance_pool();
-
             self.filtered = apply_filters(&all_instances, &filters);
+            if !env_terms.is_empty() {
+                self.filtered.retain(|i| {
+                    let env = instance_env(i).map(|e| e.to_ascii_lowercase());
+                    env_terms.iter().all(|t| env.as_deref() == Some(t.as_str()))
+                });
+            }
 
             // Apply tag-specific rules using "TagKey: value" syntax.
             // Include rules with colon require the tag to match.
@@ -30322,6 +30350,8 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                 dlg.results.clear();
                             }
                         });
+                        let report_text_w =
+                            (ctx.content_rect().width() - 40.0).max(400.0).min(720.0) - 220.0;
                         egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                             egui::Grid::new("agent_rem_report")
                                 .num_columns(3)
@@ -30336,7 +30366,14 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                         };
                                         ui.label(egui::RichText::new(tag).strong().color(colour));
                                         ui.label(r.label.as_str());
-                                        ui.label(text.as_str());
+                                        // A failure carries ansible's own error, which can
+                                        // be one very long line. A bare label in a Grid
+                                        // cell sets the column's width, and the window
+                                        // grew to fit it; bound the cell and wrap.
+                                        ui.scope(|ui| {
+                                            ui.set_max_width(report_text_w);
+                                            ui.add(egui::Label::new(text.as_str()).wrap());
+                                        });
                                         ui.end_row();
                                     }
                                 });
