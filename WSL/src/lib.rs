@@ -26,6 +26,7 @@ pub mod forwards;
 pub mod forwards_check;
 pub mod gui_cli;
 pub mod grafana;
+pub mod node_exporter_fix;
 pub mod inventory;
 pub mod instance_age;
 pub mod jira;
