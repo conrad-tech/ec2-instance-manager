@@ -6302,6 +6302,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         instance_age_cfg: ec2_manager::features::InstanceAgeFeature,
         grafana_cfg: ec2_manager::features::GrafanaFeature,
         disk_grow_cfg: ec2_manager::features::DiskGrowFeature,
+        node_exporter_cfg: ec2_manager::features::NodeExporterFixFeature,
         app_config: ec2_manager::config::AppConfig,
         mode: Mode,
         in_flight: ReaperInFlight,
@@ -6318,6 +6319,8 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         grafana_allowed: bool,
         /// The same for the disk-utilization watcher.
         disk_grow_allowed: bool,
+        /// The same for the node exporter watcher (`node_exporter_fix`).
+        node_exporter_allowed: bool,
     }
 
     /// Why a manual Run Remediation must not proceed for `route`, if it must
@@ -6332,6 +6335,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         instance_age_allowed: bool,
         grafana_allowed: bool,
         disk_grow_allowed: bool,
+        node_exporter_allowed: bool,
     ) -> Option<&'static str> {
         match route {
             DryRunRoute::Reaper => None,
@@ -6357,6 +6361,21 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 "this is a disk-utilization alert, and you are not on \
                  disk_grow.allowed_users (or the watcher is not enabled) — no volume \
                  was grown",
+            ),
+            DryRunRoute::NodeExporter if !node_exporter_allowed => Some(
+                "this is a node exporter alert, and you are not on \
+                 node_exporter_fix.allowed_users (or the watcher is not enabled) — \
+                 nothing was deployed or refreshed",
+            ),
+            // Deliberately refused even for a listed user. The watcher's
+            // incident flow (occurrence count, acknowledge, probe, batches,
+            // settle, close) lives inline in its poll thread and is not
+            // factored for a one-off run; a second copy here would be a
+            // second deploy path with its own claims to get wrong.
+            DryRunRoute::NodeExporter => Some(
+                "this is a node exporter alert: Run Remediation for this alert type is \
+                 not supported yet — use the watcher (it acts on its own while you are on \
+                 call); nothing was run",
             ),
             DryRunRoute::Pingdom => Some(
                 "this is a Pingdom alert: Pingdom has no remediation (it only \
@@ -6408,6 +6427,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 &env.unhealthy_cfg,
                 &env.instance_age_cfg,
                 &env.grafana_cfg,
+                &env.node_exporter_cfg,
             );
             let _ = tx.send(ReaperEvent::SourcedNote {
                 source: LogSource::AlertTest,
@@ -6423,6 +6443,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 env.instance_age_allowed,
                 env.grafana_allowed,
                 env.disk_grow_allowed,
+                env.node_exporter_allowed,
             ) {
                 let _ = tx.send(ReaperEvent::SourcedNote {
                     source: LogSource::AlertTest,
@@ -6451,6 +6472,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 DryRunRoute::Grafana => run_grafana_remediation(&env, full),
                 DryRunRoute::DiskGrow => run_disk_grow_remediation(&env, full),
                 // Refused above.
+                DryRunRoute::NodeExporter => {}
                 DryRunRoute::Pingdom | DryRunRoute::Neither => {}
             }
         });
@@ -8091,6 +8113,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
          Grafana: terminates the instance the alert names and waits for its replacement.\n\
          Disk utilization (EC2): grows the larger EBS volume (+1 TB, else +10%) and its XFS \
          filesystem, then comments on the alert.\n\
+         Node exporter: not run from here - the watcher handles it.\n\
          Instance age: terminates the aged instance if the safety checks allow it.\n\
          Pingdom: no fix to run - use Test Alert Match.\n\n\
          Each route needs you on that watcher's allowed_users. Works on an open, closed, \
@@ -8102,10 +8125,18 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
     /// config at all, so it only counts while it is armed for this user;
     /// otherwise a closed build would swallow those alerts from custom
     /// alerts with nothing acting on them.
-    fn custom_alerts_should_skip(route: DryRunRoute, disk_grow_active: bool) -> bool {
+    ///
+    /// The node exporter watcher is the same: its shipped title rule claims
+    /// `Cassandra-Missing-Node-Exporter-Info` whether or not it is armed.
+    fn custom_alerts_should_skip(
+        route: DryRunRoute,
+        disk_grow_active: bool,
+        node_exporter_active: bool,
+    ) -> bool {
         match route {
             DryRunRoute::Neither => false,
             DryRunRoute::DiskGrow => disk_grow_active,
+            DryRunRoute::NodeExporter => node_exporter_active,
             _ => true,
         }
     }
@@ -8118,6 +8149,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         Grafana,
         /// An EC2 `DiskUtilization` alert: grow the data volume.
         DiskGrow,
+        /// A `Cassandra-Missing-Node-Exporter-Info` alert: probe and re-run
+        /// the playbook, or refresh the ASG apps.
+        NodeExporter,
         InstanceAge,
         Pingdom,
         /// No watcher claims it. Nothing is run and nothing is escalated —
@@ -8131,9 +8165,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
     /// thorough run — which answers the pingdom question along the way.
     /// **Unhealthy-host outranks instance-age**, the older claim on the same
     /// `UnHealthyHostCount` alarms — `instance_age::claims` already excludes
-    /// both reaper and unhealthy-host, so this is five deep: reaper, then
-    /// unhealthy-host, then Grafana, then disk grow, then instance-age, then
-    /// pingdom. Disk grow reads only the title (`[EC2]` + `DiskUtilization`),
+    /// both reaper and unhealthy-host, so this is six deep: reaper, then
+    /// unhealthy-host, then Grafana, then disk grow, then node exporter, then
+    /// instance-age, then pingdom (custom alerts sit below all of them). Disk grow reads only the title (`[EC2]` + `DiskUtilization`),
     /// so it takes no config of its own; the shipped instance-age rules do
     /// not match such a title (pinned by a test), so placing it above them
     /// needs no change to `instance_age::claims`.
@@ -8147,6 +8181,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         unhealthy_cfg: &ec2_manager::features::UnhealthyHostFeature,
         instance_age_cfg: &ec2_manager::features::InstanceAgeFeature,
         grafana_cfg: &ec2_manager::features::GrafanaFeature,
+        node_exporter_cfg: &ec2_manager::features::NodeExporterFixFeature,
     ) -> DryRunRoute {
         if ec2_manager::reaper::identifies(alert, reaper_cfg) {
             DryRunRoute::Reaper
@@ -8156,12 +8191,21 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             DryRunRoute::Grafana
         } else if ec2_manager::disk_grow::claims(alert, reaper_cfg, unhealthy_cfg, grafana_cfg) {
             DryRunRoute::DiskGrow
+        } else if ec2_manager::node_exporter_fix::claims(
+            alert,
+            node_exporter_cfg,
+            reaper_cfg,
+            unhealthy_cfg,
+            grafana_cfg,
+        ) {
+            DryRunRoute::NodeExporter
         } else if ec2_manager::instance_age::claims(
             alert,
             instance_age_cfg,
             reaper_cfg,
             unhealthy_cfg,
             grafana_cfg,
+            node_exporter_cfg,
         ) {
             DryRunRoute::InstanceAge
         } else if ec2_manager::pingdom::identifies(alert, pingdom_cfg) {
@@ -11789,10 +11833,6 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
     /// takes a few seconds, a broken one never reports).
     const SCRIPT_PREP_WAIT: Duration = Duration::from_secs(30);
 
-    /// Send each command, waiting for the remote shell prompt to
-    /// redraw before the next (falling back to a timeout so a
-    /// missed prompt-redraw never wedges the run).
-    #[allow(clippy::too_many_arguments)]
     /// How a typed step appears in the app log. A step beginning with a
     /// space is a secret line (the `HISTCONTROL=ignorespace` convention: the
     /// Ansible vault password export, the Vault token export, the PEM
@@ -11814,6 +11854,10 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         candidates.iter().copied().find(|t| !excluded.contains(t))
     }
 
+    /// Send each command, waiting for the remote shell prompt to
+    /// redraw before the next (falling back to a timeout so a
+    /// missed prompt-redraw never wedges the run).
+    #[allow(clippy::too_many_arguments)]
     fn run_script_worker(
         writer: Arc<Mutex<Box<dyn Write + Send>>>,
         prompt_ready: Arc<(Mutex<u64>, Condvar)>,
@@ -13373,6 +13417,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         /// The compiled-in disk-utilization rules, for the dry run and the
         /// manual remediation. The watcher's own copy is moved into its thread.
         disk_grow_cfg: ec2_manager::features::DiskGrowFeature,
+        /// The compiled-in node exporter rules, for routing (Test Alert Match
+        /// and Run Remediation). The watcher's own copy is moved into its thread.
+        node_exporter_cfg: ec2_manager::features::NodeExporterFixFeature,
         /// Where a dry run reports back to the *window* — an alert that
         /// could not be fetched, one no watcher claims, a send that did not
         /// go, and the address a send that did go reached. A channel, not a
@@ -14034,6 +14081,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         features.reaper.clone(),
                         features.unhealthy_host.clone(),
                         features.grafana.clone(),
+                        features.node_exporter_fix.clone(),
                         config.clone(),
                         options.mode.clone(),
                     ))
@@ -14401,6 +14449,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 instance_age_cfg: features.instance_age.clone(),
                 grafana_cfg: features.grafana.clone(),
                 disk_grow_cfg: features.disk_grow.clone(),
+                node_exporter_cfg: features.node_exporter_fix.clone(),
                 dry_run_status_tx,
                 dry_run_status_rx,
                 reaper_probe_enabled: features
@@ -22961,6 +23010,10 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         "  Disk utilization (EC2): grows the larger EBS volume (+1 TB, else +10%) and its XFS filesystem on the instance.",
                     );
                     ui.label(
+                        "  Node exporter: not supported here yet - nothing is run; the \
+                         watcher handles it",
+                    );
+                    ui.label(
                         "  Instance age: terminates the aged instance if the safety checks \
                          allow it",
                     );
@@ -23031,6 +23084,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         instance_age_cfg: self.instance_age_cfg.clone(),
                         grafana_cfg: self.grafana_cfg.clone(),
                         disk_grow_cfg: self.disk_grow_cfg.clone(),
+                        node_exporter_cfg: self.node_exporter_cfg.clone(),
                         app_config: self.config.clone(),
                         mode: self.options.mode.clone(),
                         in_flight: Arc::clone(&self.reaper_in_flight),
@@ -23040,6 +23094,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         instance_age_allowed: self.instance_age_cfg.is_allowed_user(&os_user),
                         grafana_allowed: self.grafana_cfg.is_allowed_user(&os_user),
                         disk_grow_allowed: self.disk_grow_cfg.is_allowed_user(&os_user),
+                        node_exporter_allowed: self.node_exporter_cfg.is_allowed_user(&os_user),
                     },
                     alert_id,
                     override_health,
@@ -26126,11 +26181,13 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                 &self.unhealthy_host_cfg,
                                 &self.instance_age_cfg,
                                 &self.grafana_cfg,
+                                &self.node_exporter_cfg,
                             ) {
                                 DryRunRoute::Reaper => Some("On-Call -> Reaper Down"),
                                 DryRunRoute::UnhealthyHost => Some("Sources -> Unhealthy Host"),
                                 DryRunRoute::Grafana => Some("Sources -> Grafana"),
                                 DryRunRoute::DiskGrow => Some("Sources -> Disk Utilization"),
+                                DryRunRoute::NodeExporter => Some("Sources -> Node Exporter"),
                                 DryRunRoute::InstanceAge => Some("Sources -> Instance Age"),
                                 DryRunRoute::Pingdom | DryRunRoute::Neither => None,
                             }
@@ -49666,6 +49723,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                 (vis.grafana, self.grafana.is_some(), Fix::Grafana),
                                 (vis.custom_alerts, self.custom_alerts.is_some(), Fix::CustomAlerts),
                                 (vis.disk_grow, self.disk_grow.is_some(), Fix::DiskGrow),
+                                (vis.node_exporter, self.node_exporter.is_some(), Fix::NodeExporter),
                             ]
                             .into_iter()
                             .filter_map(|(listed, armed, fix)| listed.then_some((fix, armed)))
@@ -53218,6 +53276,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         // armed for this user (see `custom_alerts_should_skip`).
         let disk_grow_active =
             features.disk_grow_enabled_for(&ec2_manager::features::current_os_user());
+        // The same for the node exporter watcher.
+        let node_exporter_active =
+            features.node_exporter_fix_enabled_for(&ec2_manager::features::current_os_user());
 
         let defs: ec2_manager::custom_alerts::SharedDefs =
             std::sync::Arc::new(std::sync::Mutex::new(initial));
@@ -53283,8 +53344,10 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                     &features.unhealthy_host,
                                     &features.instance_age,
                                     &features.grafana,
+                                    &features.node_exporter_fix,
                                 ),
                                 disk_grow_active,
+                                node_exporter_active,
                             );
                             let now_ms = monotonic_ms(started);
                             if let Considered::Watching { name } =
@@ -53868,6 +53931,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         reaper_cfg: ec2_manager::features::ReaperFeature,
         unhealthy_cfg: ec2_manager::features::UnhealthyHostFeature,
         grafana_cfg: ec2_manager::features::GrafanaFeature,
+        node_exporter_cfg: ec2_manager::features::NodeExporterFixFeature,
         app_config: ec2_manager::config::AppConfig,
         mode: Mode,
     ) -> InstanceAgeRuntime {
@@ -54158,7 +54222,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         Ok(list) => {
                             let mut claimed = 0usize;
                             for listed in &list {
-                                if !ia::claims(listed, &cfg, &reaper_cfg, &unhealthy_cfg, &grafana_cfg) {
+                                if !ia::claims(listed, &cfg, &reaper_cfg, &unhealthy_cfg, &grafana_cfg, &node_exporter_cfg) {
                                     continue;
                                 }
                                 if reaper::alert_is_closed(&listed.status)
@@ -55389,6 +55453,11 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             };
 
             loop {
+                // Paused from Manage Fixes: skip the whole poll. A deploy
+                // reply waiting meanwhile stays in the channel for later.
+                if ec2_manager::fix_pause::hold(ec2_manager::fix_pause::Fix::NodeExporter) {
+                    continue;
+                }
                 let now_ms = monotonic_ms(started);
 
                 // 1. The deploy driver's answers, and the backstop for one
@@ -73583,14 +73652,15 @@ drwxr-xr-x 5 user user 4096 Jan 10 12:00 ..
                 &UnhealthyHostFeature::default(),
                 &ia_cfg,
                 &g,
+                &ec2_manager::features::NodeExporterFixFeature::default(),
             );
             assert_eq!(route, DryRunRoute::Grafana);
         }
 
         #[test]
         fn a_manual_grafana_remediation_needs_the_grafana_list() {
-            assert!(manual_remediation_refusal(DryRunRoute::Grafana, false, false, true, false).is_none());
-            let refused = manual_remediation_refusal(DryRunRoute::Grafana, true, true, false, false)
+            assert!(manual_remediation_refusal(DryRunRoute::Grafana, false, false, true, false, false).is_none());
+            let refused = manual_remediation_refusal(DryRunRoute::Grafana, true, true, false, false, false)
                 .expect("refused");
             assert!(refused.contains("grafana.allowed_users"));
         }
@@ -73618,6 +73688,7 @@ drwxr-xr-x 5 user user 4096 Jan 10 12:00 ..
                 &UnhealthyHostFeature::default(),
                 &InstanceAgeFeature::default(),
                 &GrafanaFeature::default(),
+                &ec2_manager::features::NodeExporterFixFeature::default(),
             );
             assert_eq!(route, DryRunRoute::DiskGrow);
             // The shipped instance-age rules sit below it and do not steal it.
@@ -73630,6 +73701,7 @@ drwxr-xr-x 5 user user 4096 Jan 10 12:00 ..
                     &UnhealthyHostFeature::default(),
                     &shipped.instance_age,
                     &GrafanaFeature::default(),
+                    &ec2_manager::features::NodeExporterFixFeature::default(),
                 ),
                 DryRunRoute::DiskGrow
             );
@@ -73654,6 +73726,7 @@ drwxr-xr-x 5 user user 4096 Jan 10 12:00 ..
                     &UnhealthyHostFeature::default(),
                     &InstanceAgeFeature::default(),
                     &GrafanaFeature::default(),
+                    &ec2_manager::features::NodeExporterFixFeature::default(),
                 ),
                 DryRunRoute::DiskGrow
             );
@@ -73669,6 +73742,7 @@ drwxr-xr-x 5 user user 4096 Jan 10 12:00 ..
                     &UnhealthyHostFeature::default(),
                     &InstanceAgeFeature::default(),
                     &grafana,
+                    &ec2_manager::features::NodeExporterFixFeature::default(),
                 ),
                 DryRunRoute::Grafana
             );
@@ -73686,14 +73760,179 @@ drwxr-xr-x 5 user user 4096 Jan 10 12:00 ..
         #[test]
         fn manual_remediation_refuses_disk_grow_for_a_user_off_the_list() {
             assert!(
-                manual_remediation_refusal(DryRunRoute::DiskGrow, true, true, true, true).is_none()
+                manual_remediation_refusal(DryRunRoute::DiskGrow, true, true, true, true, false).is_none()
             );
-            let refused = manual_remediation_refusal(DryRunRoute::DiskGrow, true, true, true, false)
+            let refused = manual_remediation_refusal(DryRunRoute::DiskGrow, true, true, true, false, false)
                 .expect("refused");
             assert!(refused.contains("disk_grow.allowed_users"), "{refused}");
             // And the other routes do not consult the disk-grow list.
             assert!(
-                manual_remediation_refusal(DryRunRoute::Grafana, true, true, true, false).is_none()
+                manual_remediation_refusal(DryRunRoute::Grafana, true, true, true, false, false).is_none()
+            );
+        }
+
+        const NODE_EXPORTER_TITLE: &str = "[EC2]: dev1-Cassandra-Missing-Node-Exporter-Info";
+
+        /// The shipped rules: Grafana's list holds `Grafana-Missing-Node-Exporter-Info`,
+        /// which is not a substring of the Cassandra title, so the node exporter
+        /// watcher takes it and neither Grafana nor instance-age does.
+        #[test]
+        fn dry_run_route_sends_a_cassandra_node_exporter_alert_here_and_not_to_grafana() {
+            let shipped = ec2_manager::features::load();
+            let route = dry_run_route(
+                &dry_run_alert(NODE_EXPORTER_TITLE),
+                &shipped.reaper,
+                &shipped.pingdom,
+                &shipped.unhealthy_host,
+                &shipped.instance_age,
+                &shipped.grafana,
+                &shipped.node_exporter_fix,
+            );
+            assert_eq!(route, DryRunRoute::NodeExporter);
+            // Instance-age, even with a rule broad enough to match, yields.
+            let ia_cfg = ec2_manager::features::InstanceAgeFeature {
+                message_contains: "Missing".to_string(),
+                ..Default::default()
+            };
+            assert_eq!(
+                dry_run_route(
+                    &dry_run_alert(NODE_EXPORTER_TITLE),
+                    &shipped.reaper,
+                    &shipped.pingdom,
+                    &shipped.unhealthy_host,
+                    &ia_cfg,
+                    &shipped.grafana,
+                    &shipped.node_exporter_fix,
+                ),
+                DryRunRoute::NodeExporter
+            );
+            // An empty title list claims nothing: it falls through.
+            assert_ne!(
+                dry_run_route(
+                    &dry_run_alert(NODE_EXPORTER_TITLE),
+                    &shipped.reaper,
+                    &shipped.pingdom,
+                    &shipped.unhealthy_host,
+                    &shipped.instance_age,
+                    &shipped.grafana,
+                    &ec2_manager::features::NodeExporterFixFeature::default(),
+                ),
+                DryRunRoute::NodeExporter
+            );
+        }
+
+        /// Grafana outranks this watcher: an alert both match is Grafana's.
+        #[test]
+        fn a_grafana_titled_node_exporter_alert_still_goes_to_grafana() {
+            let shipped = ec2_manager::features::load();
+            let route = dry_run_route(
+                &dry_run_alert("Grafana-Missing-Node-Exporter-Info"),
+                &shipped.reaper,
+                &shipped.pingdom,
+                &shipped.unhealthy_host,
+                &shipped.instance_age,
+                &shipped.grafana,
+                &shipped.node_exporter_fix,
+            );
+            assert_eq!(route, DryRunRoute::Grafana);
+            // Even with a node-exporter rule broad enough to match it.
+            let broad = ec2_manager::features::NodeExporterFixFeature {
+                title_contains: vec!["Missing-Node-Exporter-Info".to_string()],
+                ..Default::default()
+            };
+            assert_eq!(
+                dry_run_route(
+                    &dry_run_alert("Grafana-Missing-Node-Exporter-Info"),
+                    &shipped.reaper,
+                    &shipped.pingdom,
+                    &shipped.unhealthy_host,
+                    &shipped.instance_age,
+                    &shipped.grafana,
+                    &broad,
+                ),
+                DryRunRoute::Grafana
+            );
+            // And disk utilization outranks it too.
+            let disk = ec2_manager::features::NodeExporterFixFeature {
+                title_contains: vec!["DiskUtilization".to_string()],
+                ..Default::default()
+            };
+            assert_eq!(
+                dry_run_route(
+                    &dry_run_alert(DISK_TITLE),
+                    &shipped.reaper,
+                    &shipped.pingdom,
+                    &shipped.unhealthy_host,
+                    &shipped.instance_age,
+                    &shipped.grafana,
+                    &disk,
+                ),
+                DryRunRoute::DiskGrow
+            );
+        }
+
+        /// Test Alert Match only assigns the alert (every route, this one
+        /// included), and Run Remediation refuses this route before anything
+        /// runs. Neither path may acknowledge, deploy, refresh or close.
+        #[test]
+        fn test_alert_match_for_this_route_never_acknowledges_or_deploys() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let forbidden = [
+                "acknowledge_alert(",
+                "close_alert(",
+                "start_instance_refresh(",
+                "DeployBatch",
+                "start_node_exporter_batch(",
+                "steps_many(",
+                "exec_remote_command(",
+                "node_exporter_probe_hosts(",
+                "ansible_vault_password(",
+            ];
+            let dry = disk_grow_fn_body(src, "fn start_alert_dry_run(");
+            for f in forbidden {
+                assert!(!dry.contains(f), "Test Alert Match must never call {f}");
+            }
+            let manual = disk_grow_fn_body(src, "fn start_manual_remediation(");
+            let arm = manual
+                .find("DryRunRoute::NodeExporter")
+                .expect("Run Remediation names the route");
+            let arm_text = &manual[arm..manual[arm..].find('\n').map_or(manual.len(), |n| arm + n)];
+            assert!(arm_text.contains("{}"), "the arm runs nothing: {arm_text}");
+            for f in forbidden {
+                assert!(!manual.contains(f), "Run Remediation must never call {f} here");
+            }
+            // Refused for everyone: off the list says so, on it says why not.
+            let off = manual_remediation_refusal(DryRunRoute::NodeExporter, true, true, true, true, false)
+                .expect("refused off the list");
+            assert!(off.contains("node_exporter_fix.allowed_users"), "{off}");
+            let on = manual_remediation_refusal(DryRunRoute::NodeExporter, true, true, true, true, true)
+                .expect("refused on the list too");
+            assert!(on.contains("not supported yet"), "{on}");
+            // And the other routes do not consult this list.
+            assert!(
+                manual_remediation_refusal(DryRunRoute::DiskGrow, true, true, true, true, false).is_none()
+            );
+        }
+
+        #[test]
+        fn the_node_exporter_poll_checks_the_pause_switch_first() {
+            assert_eq!(ec2_manager::fix_pause::Fix::NodeExporter.label(), "Node Exporter (EC2)");
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let body = disk_grow_fn_body(src, "fn start_node_exporter_poll(");
+            let looped = body.find("            loop {").expect("the poll loop");
+            let hold = body
+                .find("fix_pause::hold(ec2_manager::fix_pause::Fix::NodeExporter)")
+                .expect("the poll checks its own pause switch");
+            assert!(looped < hold, "checked inside the loop, every poll");
+            let first = body[looped..].find("reply_rx").expect("replies") + looped;
+            assert!(hold < first, "the pause switch is checked before anything else");
+            assert!(hold < body.find("oncall::is_on_call(").expect("the on-call lookup"));
+            // And Manage Fixes lists it, gated like the others.
+            assert!(
+                src.contains("(vis.node_exporter, self.node_exporter.is_some(), Fix::NodeExporter)"),
+                "Manage Fixes row"
             );
         }
 
@@ -73769,13 +74008,13 @@ drwxr-xr-x 5 user user 4096 Jan 10 12:00 ..
         #[test]
         fn manual_remediation_is_refused_unless_the_alert_type_has_a_fix_you_may_run() {
             use DryRunRoute::*;
-            assert_eq!(manual_remediation_refusal(Reaper, false, false, false, false), None);
-            assert_eq!(manual_remediation_refusal(UnhealthyHost, true, false, false, false), None);
-            assert!(manual_remediation_refusal(UnhealthyHost, false, true, false, false).is_some());
-            assert_eq!(manual_remediation_refusal(InstanceAge, false, true, false, false), None);
-            assert!(manual_remediation_refusal(InstanceAge, true, false, false, false).is_some());
-            assert!(manual_remediation_refusal(Pingdom, true, true, false, false).is_some());
-            assert!(manual_remediation_refusal(Neither, true, true, false, false).is_some());
+            assert_eq!(manual_remediation_refusal(Reaper, false, false, false, false, false), None);
+            assert_eq!(manual_remediation_refusal(UnhealthyHost, true, false, false, false, false), None);
+            assert!(manual_remediation_refusal(UnhealthyHost, false, true, false, false, false).is_some());
+            assert_eq!(manual_remediation_refusal(InstanceAge, false, true, false, false, false), None);
+            assert!(manual_remediation_refusal(InstanceAge, true, false, false, false, false).is_some());
+            assert!(manual_remediation_refusal(Pingdom, true, true, false, false, false).is_some());
+            assert!(manual_remediation_refusal(Neither, true, true, false, false, false).is_some());
         }
 
         /// The confirmation must hand off to the router, not straight to the
@@ -73805,6 +74044,7 @@ drwxr-xr-x 5 user user 4096 Jan 10 12:00 ..
                     &unhealthy_host_cfg(),
                     &dry_run_instance_age_cfg(),
                     &ec2_manager::features::GrafanaFeature::default(),
+                    &ec2_manager::features::NodeExporterFixFeature::default(),
                 ),
                 DryRunRoute::Pingdom
             );
@@ -73822,6 +74062,7 @@ drwxr-xr-x 5 user user 4096 Jan 10 12:00 ..
                     &unhealthy_host_cfg(),
                     &dry_run_instance_age_cfg(),
                     &ec2_manager::features::GrafanaFeature::default(),
+                    &ec2_manager::features::NodeExporterFixFeature::default(),
                 ),
                 DryRunRoute::Reaper
             );
@@ -73842,6 +74083,7 @@ drwxr-xr-x 5 user user 4096 Jan 10 12:00 ..
                     &unhealthy_host_cfg(),
                     &dry_run_instance_age_cfg(),
                     &ec2_manager::features::GrafanaFeature::default(),
+                    &ec2_manager::features::NodeExporterFixFeature::default(),
                 ),
                 DryRunRoute::Reaper
             );
@@ -73861,6 +74103,7 @@ drwxr-xr-x 5 user user 4096 Jan 10 12:00 ..
                     &unhealthy_host_cfg(),
                     &dry_run_instance_age_cfg(),
                     &ec2_manager::features::GrafanaFeature::default(),
+                    &ec2_manager::features::NodeExporterFixFeature::default(),
                 ),
                 DryRunRoute::UnhealthyHost
             );
@@ -73876,6 +74119,7 @@ drwxr-xr-x 5 user user 4096 Jan 10 12:00 ..
                     &unhealthy_host_cfg(),
                     &dry_run_instance_age_cfg(),
                     &ec2_manager::features::GrafanaFeature::default(),
+                    &ec2_manager::features::NodeExporterFixFeature::default(),
                 ),
                 DryRunRoute::UnhealthyHost
             );
@@ -73893,6 +74137,7 @@ drwxr-xr-x 5 user user 4096 Jan 10 12:00 ..
                     &unhealthy_host_cfg(),
                     &dry_run_instance_age_cfg(),
                     &ec2_manager::features::GrafanaFeature::default(),
+                    &ec2_manager::features::NodeExporterFixFeature::default(),
                 ),
                 DryRunRoute::Reaper
             );
@@ -73911,6 +74156,7 @@ drwxr-xr-x 5 user user 4096 Jan 10 12:00 ..
                     &unhealthy_host_cfg(),
                     &dry_run_instance_age_cfg(),
                     &ec2_manager::features::GrafanaFeature::default(),
+                    &ec2_manager::features::NodeExporterFixFeature::default(),
                 ),
                 DryRunRoute::Neither
             );
@@ -73929,6 +74175,7 @@ drwxr-xr-x 5 user user 4096 Jan 10 12:00 ..
                     &unhealthy_host_cfg(),
                     &dry_run_instance_age_cfg(),
                     &ec2_manager::features::GrafanaFeature::default(),
+                    &ec2_manager::features::NodeExporterFixFeature::default(),
                 ),
                 DryRunRoute::Neither
             );
@@ -73946,6 +74193,7 @@ drwxr-xr-x 5 user user 4096 Jan 10 12:00 ..
                     &unhealthy_host_cfg(),
                     &dry_run_instance_age_cfg(),
                     &ec2_manager::features::GrafanaFeature::default(),
+                    &ec2_manager::features::NodeExporterFixFeature::default(),
                 ),
                 DryRunRoute::InstanceAge
             );
@@ -73966,6 +74214,7 @@ drwxr-xr-x 5 user user 4096 Jan 10 12:00 ..
                     &unhealthy_host_cfg(),
                     &dry_run_instance_age_cfg(),
                     &ec2_manager::features::GrafanaFeature::default(),
+                    &ec2_manager::features::NodeExporterFixFeature::default(),
                 ),
                 DryRunRoute::Reaper
             );
@@ -73980,6 +74229,7 @@ drwxr-xr-x 5 user user 4096 Jan 10 12:00 ..
                     &unhealthy_host_cfg(),
                     &dry_run_instance_age_cfg(),
                     &ec2_manager::features::GrafanaFeature::default(),
+                    &ec2_manager::features::NodeExporterFixFeature::default(),
                 ),
                 DryRunRoute::UnhealthyHost
             );
@@ -73999,6 +74249,7 @@ drwxr-xr-x 5 user user 4096 Jan 10 12:00 ..
                     &unhealthy_host_cfg(),
                     &ec2_manager::features::InstanceAgeFeature::default(),
                     &ec2_manager::features::GrafanaFeature::default(),
+                    &ec2_manager::features::NodeExporterFixFeature::default(),
                 ),
                 DryRunRoute::Neither
             );
@@ -82998,7 +83249,8 @@ fed_expire = 4000000000
                 &ia_cfg,
                 &ReaperFeature::default(),
                 &UnhealthyHostFeature::default(),
-                &g
+                &g,
+                &ec2_manager::features::NodeExporterFixFeature::default()
             ));
         }
 
@@ -83523,18 +83775,23 @@ fed_expire = 4000000000
         #[test]
         fn custom_alerts_yield_to_disk_grow_only_while_it_is_armed() {
             use DryRunRoute::*;
-            assert!(!custom_alerts_should_skip(DiskGrow, false), "a closed build must not swallow it");
-            assert!(custom_alerts_should_skip(DiskGrow, true));
-            assert!(!custom_alerts_should_skip(Neither, true));
-            assert!(!custom_alerts_should_skip(Neither, false));
+            assert!(!custom_alerts_should_skip(DiskGrow, false, true), "a closed build must not swallow it");
+            assert!(custom_alerts_should_skip(DiskGrow, true, false));
+            // The node exporter watcher likewise only while it is armed: its
+            // shipped title rule claims with nothing acting on a closed build.
+            assert!(!custom_alerts_should_skip(NodeExporter, true, false));
+            assert!(custom_alerts_should_skip(NodeExporter, false, true));
+            assert!(!custom_alerts_should_skip(Neither, true, true));
+            assert!(!custom_alerts_should_skip(Neither, false, false));
             for r in [Reaper, UnhealthyHost, Grafana, InstanceAge, Pingdom] {
-                assert!(custom_alerts_should_skip(r, false) && custom_alerts_should_skip(r, true));
+                assert!(custom_alerts_should_skip(r, false, false) && custom_alerts_should_skip(r, true, true));
             }
             // Assembled: a literal would count as a call site in another scan.
             let sig = format!("fn start_custom_alerts_{}(", "poll");
             let poll = disk_grow_fn_body(disk_grow_prod_src(), &sig);
             assert!(poll.contains("custom_alerts_should_skip("), "{poll}");
             assert!(poll.contains("disk_grow_enabled_for("), "{poll}");
+            assert!(poll.contains("node_exporter_fix_enabled_for("), "{poll}");
         }
 
         #[test]
@@ -83631,7 +83888,7 @@ fed_expire = 4000000000
             ));
             assert!(!src.contains("Reaper alerts only."), "the hover is not reaper-only");
             assert_eq!(src.matches("RUN_REMEDIATION_HOVER").count(), 3, "defined once, used twice");
-            for route in ["Reaper down", "Unhealthy host", "Grafana", "Disk utilization", "Instance age", "Pingdom"] {
+            for route in ["Reaper down", "Unhealthy host", "Grafana", "Disk utilization", "Node exporter", "Instance age", "Pingdom"] {
                 assert!(RUN_REMEDIATION_HOVER.contains(route), "{route}");
             }
         }

@@ -204,7 +204,7 @@ pub enum Health {
 /// Markers are matched as whole lines, so the echoed command is not a result.
 pub fn parse_probe(output: &str) -> Health {
     let lines: Vec<&str> = output.lines().map(|l| l.trim()).collect();
-    let has = |m: &str| lines.iter().any(|l| *l == m);
+    let has = |m: &str| lines.contains(&m);
     let failed: Vec<String> = CHECKS
         .iter()
         .filter(|c| has(&format!("__NE_{c}_FAIL__")))

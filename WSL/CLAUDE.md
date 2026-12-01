@@ -61,6 +61,14 @@ toolbar badge counts, the editable due date and Open in Jira — the measured
 baseline immediately before that work was 1522 tests / 24 warnings, on the
 same tree. (Before phase 1 of the resource browser this line had been stale
 for months, reading 356 tests / 21 warnings.)
+- **Latest, 2026-12-01 on `node-exporter-watcher`** (after the node exporter
+  watcher's routing task): `cargo test --features gui` — 2483 pass, 0 fail
+  (1582 lib + 3 CLI + 898 GUI). `cargo build --features gui` — one warning,
+  the lib's unused `mut` (now at `config.rs:363`). `cargo clippy --features
+  gui` — **47 `^warning` lines** (14 lib + 31 GUI + the two summaries), the
+  same 47 as the branch's base `b53774e`; none in a line the branch added.
+  Windows release cross-compile — exit 0, its only warning that same
+  `config.rs` unused `mut`. The bullets below are older measurements.
 - `cargo build --features gui` — one pre-existing warning (`config.rs:350` unused `mut`)
 - `cargo test --features gui` — 2231 tests pass, 0 fail (1389 lib + 3 CLI + 839 GUI),
   remeasured 2026-10-28 on `disk-utilization-watcher` after the disk-utilization
@@ -2112,6 +2120,140 @@ GUI thread (`start_disk_grow_poll`) makes every call. Spec:
   - **First live use**: arm one environment only, run Test Alert Match on a
     real alert, then Run Remediation on a low-risk box before leaving it to the
     poll, and confirm the alert note posts.
+
+### Node exporter watcher: probe, re-run the playbook, or refresh
+
+`src/node_exporter_fix.rs` (pure: claim, subject parsing, occurrences,
+batches, probe parsing, the incident state machine) is the sixth watcher on
+the JSM feed, for `[EC2]: <env>-Cassandra-Missing-Node-Exporter-Info`. The GUI
+holds the poll thread (`start_node_exporter_poll`) and, on the main thread,
+the playbook batch driver (`start_node_exporter_batch` /
+`poll_node_exporter_batches`). **On call only**; a failed on-call lookup
+counts as off call. Spec:
+`docs/superpowers/specs/2026-11-30-node-exporter-watcher-design.md`.
+
+- **Gate:** `node_exporter_fix.enabled` AND a named user in `allowed_users`
+  (`"*"` NOT honoured), a non-empty `title_contains`, Live mode, JSM
+  credentials and `MY_ID`. `node_exporter_gate_report` names each dark state
+  to its own log source (**Node Exporter**, visible only to users listed by
+  name); the shared `gates:` line does not name it. Ships closed.
+- **The alert cannot name the instance** (node exporter is what reports the
+  id; `Instance ID` arrives as an unrendered template and is ignored). The
+  subject is `Application` / `Environment` / `Account` / `Region` from the
+  description, each refused if blank or carrying `{ } % < >`, and
+  whitelisted (`is_safe_token`, `is_safe_region`) before any of it reaches
+  a shell or an `aws` argument. Hosts are every *running* instance tagged
+  `ApplicationName=<app>` and `MMODAL_ENV=<env>` (exact, case-insensitive),
+  matched in Rust rather than in a describe filter.
+- **Two occurrence limits, key = `ENV|app`** (environment upper-cased, app
+  lower-cased), counted per 24h sliding window (`occurrence_window_mins`):
+  - playbook path: `max_occurrences` **2** — the third inside the window is
+    left alone;
+  - ASG refresh path (`refresh_applications`): `refresh_max_occurrences`
+    **1** — the second is left alone. Node exporter is baked into those
+    instances' userdata, so a repeat means the refresh did not fix it.
+  - **Left alone means NOT acknowledged**, one Warn, nothing else — it keeps
+    ringing for a person. **And it is not recorded**: only incident starts
+    count, so the window re-arms by itself as starts age out.
+  - The count is taken first and the acknowledge is the first action.
+- **A duplicate** (a new alert while that key's incident runs) is
+  acknowledged and otherwise ignored; it is not counted and never refreshes a
+  deadline. Already-acknowledged alerts are left alone before counting.
+- **ASG apps never consult SSM.** No probe, no reachability check, no
+  escalation for an offline agent: read each instance's
+  `aws:autoscaling:groupName` (any unreadable -> refuse the run and
+  escalate), `start_instance_refresh` per distinct group (the single call
+  site, 100% min / 110% max), wait for `Successful` (bounded by
+  `refresh_ceiling_mins`, 45), settle `settle_mins` (12), re-read.
+  **The app never closes the alert on this path** — nothing was verified by
+  a probe. `InstanceRefreshInProgress` is tracked, not paged.
+  **The 100/110 setting is unverified on a desired=1 group** (110% of 1 may
+  round down to no headroom), as for Grafana.
+- **Playbook path: the read-only probe decides who gets the playbook.**
+  `node_exporter_probe.sh` over SSM, six checks, each printing its own
+  runtime-assembled `__NE_<CHECK>_OK/FAIL__` marker matched as a whole line
+  (a missing marker is a failure): (1) `/usr/bin/node_exporter` executable
+  and `--version` = `node_exporter_version`; (2) `systemctl is-active` =
+  active and `is-enabled` = enabled; (3) the unit file exists; (4) port 9100
+  LISTENing and owned by `node_exporter` (`ss -tlnp`); (5) at least one
+  `/usr/local/sbin/*collector*.sh`, each with a root cron entry, plus the
+  `service_monitor.py` entry (crontab contents never logged); (6) a `.prom`
+  in `/opt/node_exporter/metrics/` newer than `metrics_fresh_mins`.
+  **Never a curl**: the exporter runs a TLS web config, so a plain HTTP
+  request fails on a healthy host. Read-only is a scan test. An unreadable
+  probe from a reachable box is unhealthy.
+- **SSM-unreachable hosts escalate once, at once, and the reachable ones are
+  still fixed.** The incident is not finished by that escalation; it carries
+  on with the rest, and `inc.escalated` keeps it to one page.
+- **Batches of `batch_size` (5), sorted by id, one at a time**: one
+  `ansible-playbook deploy_node_exporter.yaml -e host=<app> --limit <batch>`
+  per batch via `ansible_deploy::steps_many`; the next starts only after the
+  previous batch's done marker. Not clean (`deploy_verdict`: rc 0 and a
+  recap with no failed/unreachable) -> that batch is retried once; a second
+  failure stops the rest and escalates. After the last batch: settle 12
+  minutes, re-read; still open -> re-probe **only the fixed hosts**; all
+  healthy -> `alerts::close_alert`; any unhealthy -> escalate.
+- **An escalated alert is left open**, including when the fixed hosts
+  re-probe healthy after an unreachable host already escalated: the alert
+  still covers that host, and closing it would bury the page.
+- **The escalation contract: exactly one signal per path, then `finish`.**
+  2nd batch failure and a failed refresh -> the `take_escalation(key)` edge
+  only (never `BatchNext::Escalate`'s value); the refresh ceiling ->
+  `Step::EscalateRefreshCeiling` only; settle-end still-open and re-probe
+  unhealthy -> the caller escalates itself. Every escalation is
+  `escalate_by_assigning`, at most once per incident, never retried.
+- **Batch replies are matched by generation.** Each `DeployBatch` carries a
+  per-dispatch `generation`, echoed in `BatchDone`; `ne_route_reply` accepts
+  only the incident's outstanding one. An incident that ends with a batch
+  still out (the 2h reply backstop, `NODE_EXPORTER_BATCH_REPLY_CAP`) keeps
+  its hosts claimed in `NeLateClaims` until that generation's reply or
+  `NODE_EXPORTER_LATE_CLAIM_CAP` (**6h**), so a fresh incident cannot deploy
+  onto a host a stuck run may still be touching.
+- **Each incident gets its own bastion tab** (`open_bastion_session`, never
+  `ensure_bastion_session`, which reuses any tab on that bastion). The tab is
+  reused for that incident's next batch only after a done marker; a hung or
+  capped batch gets Ctrl+C + `unset` and its tab is marked dead. Manual
+  Scripts runs never reuse a driver tab (`pick_reusable_tab`). The account's
+  inventory must be loaded in the app, or every batch refuses (and the
+  incident escalates after its retry).
+- **The vault password**: Credential Manager generic credential
+  `ec2_manager/ansible_<ENV>` (ENV upper-cased), password = the Ansible vault
+  password; `ANSIBLE_VAULT_PASSWORD_<ENV>` overrides. Store it with
+  `cmdkey /generic:ec2_manager/ansible_DEV1 /user:ansible /pass` (prompts for
+  the password). Missing = that batch refuses, never prompts. It is read only
+  in the driver, typed only into the bastion tab (base64), and **secret
+  steps are masked in the log**: `run_script_worker` logs every step through
+  `step_log_text`, which shows a step beginning with a space (the
+  `HISTCONTROL=ignorespace` convention) as `<hidden: secret line>`.
+- **Precedence** (Test Alert Match / Run Remediation / custom alerts):
+  reaper > unhealthy host > Grafana > disk utilization > **node exporter** >
+  instance-age > pingdom > custom. `instance_age::claims` takes the node
+  exporter config and yields to it; Grafana's `Grafana-Missing-Node-Exporter-Info`
+  is not a substring of the Cassandra title, so the two never collide.
+  Custom alerts yield to this watcher only while it is armed for the user
+  (`custom_alerts_should_skip`), as for disk utilization.
+- **Test Alert Match only assigns the alert**, as for every route; it never
+  acknowledges, probes, deploys, refreshes or closes
+  (`test_alert_match_for_this_route_never_acknowledges_or_deploys`).
+  **Run Remediation refuses this route for everyone**, with a sentence:
+  off `node_exporter_fix.allowed_users` it says so, on it it says "not
+  supported yet — use the watcher". The incident flow lives inline in the
+  poll thread and is not factored for a one-off run; a second copy would be a
+  second deploy path with its own claims to get wrong.
+- **Manage Fixes row** `Node Exporter (EC2)` (`fix_pause::Fix::NodeExporter`);
+  the poll checks it first thing every loop. A deploy reply that arrives
+  while paused waits in the channel.
+- **`alerts::close_alert` is ASSUMED, not verified**: `POST
+  {ops_base}/alerts/{id}/close` with `{}`, the Opsgenie-compatible shape. A
+  failed close is logged (Warn) and not escalated — the fix verified healthy.
+  **Verify on first live use.**
+- **State is in memory**: occurrence history, duplicates and late claims are
+  lost on restart.
+- **First live use:** arm ONE environment only; run Test Alert Match on a
+  real alert first; confirm the close endpoint on a real alert before relying
+  on it; watch the first batch's tab (unattended SSM login and `sudo` for the
+  person login on a real bastion are unverified, as are the describe filter
+  and the `InstanceRefreshInProgress` fallback).
 
 ### Custom alerts: Add/Update alert (Alerts window)
 

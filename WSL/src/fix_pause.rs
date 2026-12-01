@@ -25,6 +25,7 @@ pub enum Fix {
     Grafana,
     CustomAlerts,
     DiskGrow,
+    NodeExporter,
 }
 
 impl Fix {
@@ -37,6 +38,7 @@ impl Fix {
             Fix::Grafana => "Grafana Missing-* Info",
             Fix::CustomAlerts => "Custom Alerts",
             Fix::DiskGrow => "Disk Utilization (EC2)",
+            Fix::NodeExporter => "Node Exporter (EC2)",
         }
     }
 }
@@ -110,5 +112,22 @@ mod tests {
         assert!(!is_paused(Fix::Grafana));
         set_paused(Fix::DiskGrow, false);
         assert!(!is_paused(Fix::DiskGrow));
+    }
+}
+
+#[cfg(test)]
+mod node_exporter_tests {
+    use super::*;
+
+    #[test]
+    fn fix_pause_lists_node_exporter() {
+        assert_eq!(Fix::NodeExporter.label(), "Node Exporter (EC2)");
+        // Uses NodeExporter only, so it cannot race the tests above.
+        assert!(!is_paused(Fix::NodeExporter));
+        set_paused(Fix::NodeExporter, true);
+        assert!(is_paused(Fix::NodeExporter));
+        assert!(!is_paused(Fix::InstanceAge));
+        set_paused(Fix::NodeExporter, false);
+        assert!(!is_paused(Fix::NodeExporter));
     }
 }

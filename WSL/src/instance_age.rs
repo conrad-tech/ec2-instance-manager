@@ -181,7 +181,7 @@ pub fn names_an_app(facts: &AlertFacts, cfg: &crate::features::InstanceAgeFeatur
 }
 
 /// Is this alert ours to act on? **Reaper wins, and so does the unhealthy-host
-/// watcher, and the Grafana watcher.**
+/// watcher, the Grafana watcher and the node exporter watcher.**
 ///
 /// Those three already have a fix and a terminate of their own for the alarms
 /// they claim, and one alarm being handled twice is the failure this exists to
@@ -196,11 +196,13 @@ pub fn claims(
     reaper_cfg: &crate::features::ReaperFeature,
     unhealthy_cfg: &crate::features::UnhealthyHostFeature,
     grafana_cfg: &crate::features::GrafanaFeature,
+    node_exporter_cfg: &crate::features::NodeExporterFixFeature,
 ) -> bool {
     identifies(alert, cfg)
         && !reaper::identifies(alert, reaper_cfg)
         && !crate::unhealthy_host::identifies(alert, unhealthy_cfg)
         && !crate::grafana::identifies(alert, grafana_cfg)
+        && !crate::node_exporter_fix::identifies(alert, node_exporter_cfg)
 }
 
 /// What shape of group the alert is about.
@@ -1209,14 +1211,33 @@ Runbook: https://example.invalid/runbook
             .extra
             .insert("alertname".to_string(), "reaper-down".to_string());
         assert!(identifies(&reaper_alert, &cfg()));
-        assert!(!claims(&reaper_alert, &cfg(), &reaper_cfg(), &uh_cfg(), &crate::features::GrafanaFeature::default()));
+        assert!(!claims(&reaper_alert, &cfg(), &reaper_cfg(), &uh_cfg(), &crate::features::GrafanaFeature::default(), &crate::features::NodeExporterFixFeature::default()));
 
         let uh_alert = alert("prod-cassandra-UnHealthyHostCount-InstanceAge");
         assert!(identifies(&uh_alert, &cfg()));
-        assert!(!claims(&uh_alert, &cfg(), &reaper_cfg(), &uh_cfg(), &crate::features::GrafanaFeature::default()));
+        assert!(!claims(&uh_alert, &cfg(), &reaper_cfg(), &uh_cfg(), &crate::features::GrafanaFeature::default(), &crate::features::NodeExporterFixFeature::default()));
 
         let ours = alert("prod-cassandra-InstanceAge-Warning");
-        assert!(claims(&ours, &cfg(), &reaper_cfg(), &uh_cfg(), &crate::features::GrafanaFeature::default()));
+        assert!(claims(&ours, &cfg(), &reaper_cfg(), &uh_cfg(), &crate::features::GrafanaFeature::default(), &crate::features::NodeExporterFixFeature::default()));
+    }
+
+    #[test]
+    fn the_node_exporter_watcher_wins_over_this_one() {
+        let ne = crate::features::NodeExporterFixFeature {
+            title_contains: vec!["Cassandra-Missing-Node-Exporter-Info".to_string()],
+            ..Default::default()
+        };
+        let broad = crate::features::InstanceAgeFeature {
+            message_contains: "Missing".to_string(),
+            ..Default::default()
+        };
+        let a = alert("[EC2]: dev1-Cassandra-Missing-Node-Exporter-Info");
+        assert!(identifies(&a, &broad));
+        let g = crate::features::GrafanaFeature::default();
+        assert!(!claims(&a, &broad, &reaper_cfg(), &uh_cfg(), &g, &ne));
+        // With no node-exporter rule it is instance-age's again.
+        let none = crate::features::NodeExporterFixFeature::default();
+        assert!(claims(&a, &broad, &reaper_cfg(), &uh_cfg(), &g, &none));
     }
 
     #[test]
