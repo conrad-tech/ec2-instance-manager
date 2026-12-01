@@ -2575,7 +2575,7 @@ mod gui {
         /// Ended: `clean` is `deploy_verdict(..).is_success()` and is the
         /// reply. `reusable` = the run reached its done marker, so the shell
         /// is back at the login and the next batch may use the tab.
-        Finished { clean: bool, reason: String, reusable: bool },
+        Finished { clean: bool, reason: String, reusable: bool, interrupt: bool },
         /// Never started: Ctrl+C and unset the password, then a failed
         /// attempt (exactly as the manual path does).
         Cancel(String),
@@ -2598,6 +2598,7 @@ mod gui {
                     clean: false,
                     reason: "the bastion tab was closed before the run reported".to_string(),
                     reusable: false,
+                    interrupt: false,
                 };
             }
             if progress.since_run_start > NE_BATCH_OPEN_WAIT {
@@ -2605,6 +2606,7 @@ mod gui {
                     clean: false,
                     reason: "the bastion session never opened".to_string(),
                     reusable: false,
+                    interrupt: false,
                 };
             }
             return NeBatchStep::Wait;
@@ -2617,12 +2619,21 @@ mod gui {
                 }
                 ad::DeployVerdict::Failed(m) | ad::DeployVerdict::Unconfirmed(m) => m.clone(),
             };
-            return NeBatchStep::Finished { clean: verdict.is_success(), reason, reusable: true };
+            return NeBatchStep::Finished {
+                clean: verdict.is_success(),
+                reason,
+                reusable: true,
+                interrupt: false,
+            };
         }
         if let Some(stuck) = ad::stuck_reason(progress) {
             return match stuck {
                 ad::Stuck::NeverStarted(m) => NeBatchStep::Cancel(m),
-                ad::Stuck::Silent(m) => NeBatchStep::Finished { clean: false, reason: m, reusable: false },
+                // The playbook may still be running on those hosts and the
+                // retry goes to a new tab with the same --limit: interrupt it.
+                ad::Stuck::Silent(m) => {
+                    NeBatchStep::Finished { clean: false, reason: m, reusable: false, interrupt: true }
+                }
             };
         }
         if progress.since_run_start > AGENT_REM_NODE_CAP {
@@ -2633,6 +2644,7 @@ mod gui {
                     AGENT_REM_NODE_CAP.as_secs() / 60
                 ),
                 reusable: false,
+                interrupt: true,
             };
         }
         NeBatchStep::Wait
@@ -11781,6 +11793,27 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
     /// redraw before the next (falling back to a timeout so a
     /// missed prompt-redraw never wedges the run).
     #[allow(clippy::too_many_arguments)]
+    /// How a typed step appears in the app log. A step beginning with a
+    /// space is a secret line (the `HISTCONTROL=ignorespace` convention: the
+    /// Ansible vault password export, the Vault token export, the PEM
+    /// write), and none of it is shown; every other step is shown truncated,
+    /// as before.
+    fn step_log_text(step: &str) -> String {
+        if step.starts_with(' ') {
+            "<hidden: secret line>".to_string()
+        } else {
+            truncate(step, 70)
+        }
+    }
+
+    /// The first of `candidates` (running tabs on the wanted bastion, in
+    /// order) that is not `excluded`: a manual Scripts run must never type
+    /// into a tab the node-exporter batch driver owns. `None` = open a new
+    /// session.
+    fn pick_reusable_tab(candidates: &[u64], excluded: &HashSet<u64>) -> Option<u64> {
+        candidates.iter().copied().find(|t| !excluded.contains(t))
+    }
+
     fn run_script_worker(
         writer: Arc<Mutex<Box<dyn Write + Send>>>,
         prompt_ready: Arc<(Mutex<u64>, Condvar)>,
@@ -11930,7 +11963,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             let shown = if is_prep {
                 "prep terminal".to_string()
             } else {
-                truncate(&step, 70)
+                step_log_text(&step)
             };
             let _ = log_tx.send(format!(
                 "[{label}] step {}/{} -> {shown}",
@@ -13544,6 +13577,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         /// Per incident key, the tab whose last batch reached its done
         /// marker: the incident's retry and later batches reuse it.
         node_exporter_tabs: HashMap<String, u64>,
+        /// Batch tabs given up on (interrupted): never reused by the driver
+        /// or by a manual Scripts run.
+        node_exporter_dead_tabs: HashSet<u64>,
         /// Finished remediations waiting on a notifier: the outcome code
         /// (`RE-F`/`RE-N`/`RE-K`/`RE-C`) and the alert's `createdAt`.
         /// Nothing reads this yet — wiring it to a send path is a separate,
@@ -14429,6 +14465,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 node_exporter_start,
                 node_exporter_batches: HashMap::new(),
                 node_exporter_tabs: HashMap::new(),
+                node_exporter_dead_tabs: HashSet::new(),
                 instance_age_notice: None,
                 instance_age_protected_lines: Vec::new(),
                 protected_alerts: std::collections::HashMap::new(),
@@ -23304,6 +23341,17 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         /// reused when its previous batch reached its done marker, otherwise
         /// a NEW session (`open_bastion_session`), never a tab some other run
         /// or a person is typing into.
+        /// Every tab the node-exporter batch driver owns: running batches,
+        /// incidents' reusable tabs, and tabs given up on.
+        fn node_exporter_driver_tabs(&self) -> HashSet<u64> {
+            self.node_exporter_batches
+                .values()
+                .map(|j| j.tab_id)
+                .chain(self.node_exporter_tabs.values().copied())
+                .chain(self.node_exporter_dead_tabs.iter().copied())
+                .collect()
+        }
+
         #[allow(clippy::too_many_arguments)]
         fn start_node_exporter_batch(
             &mut self,
@@ -23317,6 +23365,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             generation: u64,
         ) -> std::result::Result<(), String> {
             use ec2_manager::ansible_deploy as ad;
+            if self.options.mode != Mode::Live {
+                return Err("the app is not in Live mode; a deploy only runs in Live mode".to_string());
+            }
             if self.node_exporter_batches.values().any(|j| j.key == key) {
                 return Err("a batch for this incident is still running".to_string());
             }
@@ -23365,7 +23416,8 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             // The incident's own tab, if its last batch ended at the login's
             // shell, the session is still up and it is still on that bastion.
             let reuse = self.node_exporter_tabs.remove(key).filter(|t| {
-                self.pty_sessions.contains_key(t)
+                !self.node_exporter_dead_tabs.contains(t)
+                    && self.pty_sessions.contains_key(t)
                     && self.connections.tabs().iter().any(|c| {
                         c.id == *t && c.running && c.instance_id == plan.bastion_id
                     })
@@ -23487,7 +23539,20 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 };
                 match ne_batch_step(text.as_deref(), &nonce, job.seen, &progress) {
                     NeBatchStep::Wait => {}
-                    NeBatchStep::Finished { clean, reason, reusable } => {
+                    NeBatchStep::Finished { clean, reason, reusable, interrupt } => {
+                        if interrupt {
+                            // A hung or over-time playbook: Ctrl+C it (and
+                            // drop the password) BEFORE replying, so the
+                            // retry cannot overlap it on the same hosts.
+                            if let Some(session) = self.pty_sessions.get(&tab_id) {
+                                if let Ok(mut w) = session.writer.lock() {
+                                    let _ = w
+                                        .write_all(&ad::cancel_unstarted_bytes())
+                                        .and_then(|()| w.flush());
+                                }
+                            }
+                            self.node_exporter_dead_tabs.insert(tab_id);
+                        }
                         self.end_node_exporter_batch(generation, clean, &reason, reusable);
                     }
                     NeBatchStep::Cancel(why) => {
@@ -23501,6 +23566,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                     .and_then(|()| w.flush());
                             }
                         }
+                        self.node_exporter_dead_tabs.insert(tab_id);
                         self.end_node_exporter_batch(generation, false, &why, false);
                     }
                 }
@@ -31261,18 +31327,18 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             instance_id: &str,
             env: &str,
         ) -> Option<(u64, bool)> {
-            // Reuse an existing running session for this instance.
+            // Reuse an existing running session for this instance, never one
+            // the node-exporter batch driver owns (it may be running
+            // ansible-playbook); with only those, open a fresh one.
             let existing: Vec<u64> = self
                 .connections
                 .tabs()
                 .iter()
                 .filter(|t| t.instance_id == instance_id && t.running)
                 .map(|t| t.id)
+                .filter(|id| self.pty_sessions.contains_key(id))
                 .collect();
-            if let Some(id) = existing
-                .into_iter()
-                .find(|id| self.pty_sessions.contains_key(id))
-            {
+            if let Some(id) = pick_reusable_tab(&existing, &self.node_exporter_driver_tabs()) {
                 self.log_info(format!(
                     "script run reusing session tab={id} instance={instance_id}"
                 ));
@@ -84567,7 +84633,7 @@ fed_expire = 4000000000
                 "{started}PLAY RECAP ****\nip-10-0-0-1 : ok=2 changed=0 unreachable=1 failed=0\n\n__ANSIBLE_DEPLOY_DONE_n1_RC=4\n"
             );
             match ne_batch_step(Some(&failed), "n1", true, &ne_progress(true, Some(30), 30, 1)) {
-                NeBatchStep::Finished { clean, reusable, reason } => {
+                NeBatchStep::Finished { clean, reusable, reason, .. } => {
                     assert!(!clean);
                     assert!(reusable, "the run ended; the shell is back at the login");
                     assert!(reason.contains("unreachable=1"), "{reason}");
@@ -84585,6 +84651,116 @@ fed_expire = 4000000000
                 ne_batch_step(Some(&clean), "n1", true, &ne_progress(true, Some(30), 30, 20 * 60)),
                 NeBatchStep::Finished { clean: true, .. }
             ));
+        }
+
+        #[test]
+        fn the_script_worker_never_logs_a_secret_line() {
+            use ec2_manager::ansible_deploy as ad;
+            let password = "Correct-Horse-Battery-9";
+            let b64 = ad::password_b64(password);
+            let ids = vec!["i-0aaa".to_string(), "i-0bbb".to_string()];
+            let bastions = ne_bastions();
+            let Ok(plan) = ne_plan_batch(&ne_inputs(&ids, Some(password), Some("i-0b45"), &bastions, &ne_lookup))
+            else {
+                panic!("planned")
+            };
+            let mut all = ne_batch_steps(&plan.request, "ne1x1", false).unwrap();
+            all.extend(ne_batch_steps(&plan.request, "ne2x1", true).unwrap());
+            let mut secret_lines = 0;
+            for step in &all {
+                let shown = step_log_text(step);
+                assert!(!shown.contains(password), "{shown}");
+                for w in 0..=b64.len().saturating_sub(8) {
+                    assert!(!shown.contains(&b64[w..w + 8]), "a slice of the base64 leaked: {shown}");
+                }
+                if step.starts_with(' ') {
+                    secret_lines += 1;
+                    assert_eq!(shown, "<hidden: secret line>");
+                } else {
+                    // Diagnostics for ordinary steps are unchanged.
+                    assert_eq!(shown, ec2_manager::util::truncate(step, 70));
+                }
+            }
+            assert_eq!(secret_lines, 2, "one password export per batch");
+            assert_eq!(step_log_text("sudo su - first.last"), "sudo su - first.last");
+            // The worker logs through it, and nothing else of a step.
+            let src = ne_prod_src();
+            let worker = &src[src.find("fn run_script_worker(").unwrap()..];
+            let worker = &worker[..worker.find("\n    }\n").unwrap()];
+            assert!(worker.contains("step_log_text(&step)"));
+            assert!(!worker.contains("truncate(&step"), "no other rendering of a step");
+        }
+
+        #[test]
+        fn a_hung_or_capped_batch_interrupts_its_tab_before_replying() {
+            let text = "__ANSIBLE_DEPLOY_START_n1\nTASK [x]\n";
+            // Silent past the cap: the live tab is interrupted.
+            match ne_batch_step(Some(text), "n1", true, &ne_progress(true, Some(1000), 1000, 16 * 60)) {
+                NeBatchStep::Finished { clean: false, reusable: false, interrupt: true, .. } => {}
+                _ => panic!("silent must interrupt"),
+            }
+            // The hour cap: likewise.
+            match ne_batch_step(Some(text), "n1", true, &ne_progress(true, Some(10), 61 * 60, 1)) {
+                NeBatchStep::Finished { clean: false, reusable: false, interrupt: true, .. } => {}
+                _ => panic!("the cap must interrupt"),
+            }
+            // A run that ended at its marker, or a tab that is gone, has
+            // nothing to interrupt.
+            let done = format!("{text}__ANSIBLE_DEPLOY_DONE_n1_RC=2\n");
+            assert!(matches!(
+                ne_batch_step(Some(&done), "n1", true, &ne_progress(true, Some(10), 10, 1)),
+                NeBatchStep::Finished { interrupt: false, reusable: true, .. }
+            ));
+            assert!(matches!(
+                ne_batch_step(None, "n1", true, &ne_progress(true, Some(10), 10, 1)),
+                NeBatchStep::Finished { interrupt: false, .. }
+            ));
+            // Every Finished that is neither reusable (ended at its marker)
+            // nor tab-less carries the interrupt.
+            for (t, p) in [
+                (Some(text), ne_progress(true, Some(1000), 1000, 16 * 60)),
+                (Some(text), ne_progress(true, Some(10), 61 * 60, 1)),
+                (Some(text), ne_progress(false, Some(10), 61 * 60, 1)),
+            ] {
+                if let NeBatchStep::Finished { reusable, interrupt, .. } = ne_batch_step(t, "n1", true, &p) {
+                    assert!(reusable || interrupt, "a live tab left running");
+                }
+            }
+            // The poll writes the cancel bytes (Ctrl+C + unset) BEFORE it
+            // replies, and the tab is never reused.
+            let poll = method_body(ne_prod_src(), "fn poll_node_exporter_batches(");
+            let fin = poll.find("NeBatchStep::Finished").expect("finished arm");
+            let arm = &poll[fin..poll.find("NeBatchStep::Cancel").expect("cancel arm")];
+            let write = arm.find("cancel_unstarted_bytes()").expect("interrupts");
+            let end = arm.find("self.end_node_exporter_batch(").expect("replies");
+            assert!(write < end);
+            assert!(arm.contains("node_exporter_dead_tabs.insert("));
+            let cancel = &poll[poll.find("NeBatchStep::Cancel").unwrap()..];
+            assert!(cancel.contains("node_exporter_dead_tabs.insert("));
+        }
+
+        #[test]
+        fn a_manual_run_never_reuses_a_driver_tab() {
+            let excluded: HashSet<u64> = [7u64, 9].into_iter().collect();
+            assert_eq!(pick_reusable_tab(&[7, 3, 9], &excluded), Some(3));
+            assert_eq!(pick_reusable_tab(&[3, 4], &excluded), Some(3));
+            assert_eq!(pick_reusable_tab(&[7, 9], &excluded), None, "only driver tabs: open a fresh one");
+            assert_eq!(pick_reusable_tab(&[], &HashSet::new()), None);
+            let ensure = method_body(ne_prod_src(), "fn ensure_bastion_session(");
+            assert!(ensure.contains("pick_reusable_tab("));
+            assert!(ensure.contains("self.node_exporter_driver_tabs()"));
+            let tabs = method_body(ne_prod_src(), "fn node_exporter_driver_tabs(");
+            for part in ["node_exporter_batches", "node_exporter_tabs", "node_exporter_dead_tabs"] {
+                assert!(tabs.contains(part), "{part}");
+            }
+        }
+
+        #[test]
+        fn a_batch_outside_live_mode_is_refused() {
+            let start = method_body(ne_prod_src(), "fn start_node_exporter_batch(");
+            let live = start.find("Mode::Live").expect("a Live check");
+            assert!(live < start.find("ansible_vault_password(").unwrap(), "before the credential is read");
+            assert!(live < start.find("open_bastion_session(").unwrap());
         }
 
         #[test]
