@@ -167,6 +167,60 @@ pub fn batches(ids: &[String], size: usize) -> Vec<Vec<String>> {
     sorted.chunks(size).map(|c| c.to_vec()).collect()
 }
 
+/// Read-only health probe, run on the box over SSM.
+pub const PROBE_SCRIPT: &str = include_str!("../assets/scripts/node_exporter_probe.sh");
+
+/// The six checks, in the order the script reports them.
+pub const CHECKS: [&str; 6] = ["binary", "service", "unit", "port", "cron", "metrics"];
+
+/// Only these may reach the shell inside the single-quoted `NE_VERSION`.
+fn version_is_safe(v: &str) -> bool {
+    v.len() <= 32
+        && v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+}
+
+/// The script with its two settings prepended. A version carrying anything
+/// but `[A-Za-z0-9._+-]` is dropped to blank (which only skips the version
+/// comparison); the window is at least a minute.
+pub fn probe_command(version: &str, fresh_mins: u64) -> String {
+    let v = version.trim();
+    let v = if version_is_safe(v) { v } else { "" };
+    format!(
+        "NE_VERSION='{v}'\nNE_FRESH_MINS={}\n{PROBE_SCRIPT}",
+        fresh_mins.max(1)
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Health {
+    Healthy,
+    /// Names of the checks that failed, in script order.
+    Unhealthy(Vec<String>),
+    /// Anything unread. Never a pass.
+    Unknown,
+}
+
+/// Markers are matched as whole lines, so the echoed command is not a result.
+pub fn parse_probe(output: &str) -> Health {
+    let lines: Vec<&str> = output.lines().map(|l| l.trim()).collect();
+    let has = |m: &str| lines.iter().any(|l| *l == m);
+    let failed: Vec<String> = CHECKS
+        .iter()
+        .filter(|c| has(&format!("__NE_{c}_FAIL__")))
+        .map(|c| c.to_string())
+        .collect();
+    if !failed.is_empty() {
+        return Health::Unhealthy(failed);
+    }
+    let all_ok = CHECKS.iter().all(|c| has(&format!("__NE_{c}_OK__")));
+    if all_ok && has("__NE_DONE__") {
+        Health::Healthy
+    } else {
+        Health::Unknown
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,5 +354,128 @@ mod tests {
         assert_eq!(batches(&ids(5), 5).len(), 1);
         assert!(batches(&[], 5).is_empty());
         assert_eq!(batches(&ids(6), 0).len(), 2);
+    }
+
+    const ALL_OK: &str = "__NE_binary_OK__\n__NE_service_OK__\n__NE_unit_OK__\n__NE_port_OK__\n__NE_cron_OK__\n__NE_metrics_OK__\n__NE_DONE__\n";
+
+    #[test]
+    fn a_full_pass_output_is_healthy() {
+        assert_eq!(parse_probe(ALL_OK), Health::Healthy);
+    }
+
+    #[test]
+    fn any_missing_marker_is_unknown_never_healthy() {
+        assert_eq!(parse_probe(""), Health::Unknown);
+        for name in CHECKS {
+            let out = ALL_OK.replace(&format!("__NE_{name}_OK__\n"), "");
+            assert_eq!(parse_probe(&out), Health::Unknown, "without {name}");
+        }
+        // A cut-off run with no done marker is not a pass either.
+        assert_eq!(parse_probe(&ALL_OK.replace("__NE_DONE__\n", "")), Health::Unknown);
+        // The echoed command line is not a result: markers match whole lines.
+        assert_eq!(
+            parse_probe("v=OK; echo __NE_binary_OK__ __NE_service_OK__"),
+            Health::Unknown
+        );
+    }
+
+    #[test]
+    fn a_failed_check_names_the_check() {
+        let out = ALL_OK.replace("__NE_cron_OK__", "__NE_cron_FAIL__");
+        assert_eq!(parse_probe(&out), Health::Unhealthy(vec!["cron".to_string()]));
+        let out = out.replace("__NE_port_OK__", "__NE_port_FAIL__");
+        assert_eq!(
+            parse_probe(&out),
+            Health::Unhealthy(vec!["port".to_string(), "cron".to_string()])
+        );
+    }
+
+    #[test]
+    fn a_fail_wins_over_a_missing_marker() {
+        assert_eq!(
+            parse_probe("__NE_unit_FAIL__\n"),
+            Health::Unhealthy(vec!["unit".to_string()])
+        );
+    }
+
+    fn executable_lines() -> Vec<String> {
+        PROBE_SCRIPT
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.starts_with('#') && !l.is_empty())
+            .collect()
+    }
+
+    #[test]
+    fn the_probe_script_changes_nothing_on_the_box() {
+        let body = executable_lines().join("\n");
+        for verb in [
+            "systemctl start", "systemctl stop", "systemctl restart",
+            "systemctl enable", "systemctl disable", "systemctl daemon-reload",
+            "service node_exporter", "crontab -e", "crontab -r", "crontab -l -", "rm ", "mv ",
+            "cp ", "chmod", "chown", "touch", "tee", "sed -i", "kill", "yum",
+            "apt", "dnf", "pip", "curl", "wget", "mkdir",
+        ] {
+            assert!(!body.contains(verb), "the probe must not run {verb}");
+        }
+        for l in executable_lines() {
+            let stripped = l.replace("2>&1", "").replace("2>/dev/null", "").replace("> /dev/null", "");
+            assert!(!stripped.contains('>'), "the probe must not redirect: {l}");
+        }
+    }
+
+    #[test]
+    fn the_probe_markers_are_assembled_at_run_time() {
+        for name in CHECKS {
+            for v in ["OK", "FAIL"] {
+                assert!(
+                    !PROBE_SCRIPT.contains(&format!("__NE_{name}_{v}__")),
+                    "literal marker {name} {v} in the script"
+                );
+            }
+        }
+        assert!(!PROBE_SCRIPT.contains("__NE_DONE__"));
+        assert!(PROBE_SCRIPT.contains("__NE_${"));
+    }
+
+    #[test]
+    fn the_probe_never_curls_port_9100() {
+        // The exporter serves TLS behind a web config; a plain request fails
+        // on a healthy box. Ownership of the listener is the check.
+        assert!(!PROBE_SCRIPT.contains("curl"));
+        assert!(!PROBE_SCRIPT.contains("wget"));
+        assert!(PROBE_SCRIPT.contains("ss -tlnp"));
+    }
+
+    #[test]
+    fn the_probe_never_prints_the_crontab() {
+        for l in executable_lines() {
+            if l.contains("crontab -l") {
+                assert!(l.contains("grep -q") || l.contains("grep -c") || l.contains("$("), "{l}");
+            }
+        }
+    }
+
+    #[test]
+    fn probe_command_prepends_the_assignments() {
+        let c = probe_command("1.8.2", 15);
+        assert!(c.starts_with("NE_VERSION='1.8.2'\nNE_FRESH_MINS=15\n"), "{c}");
+        assert!(c.ends_with(PROBE_SCRIPT));
+        let blank = probe_command("", 15);
+        assert!(blank.starts_with("NE_VERSION=''\n"));
+    }
+
+    #[test]
+    fn probe_command_refuses_a_version_with_shell_characters() {
+        for bad in ["1.0; rm -rf /", "$(id)", "a b", "1.0'x", "`id`", "1\n2", "a|b"] {
+            let c = probe_command(bad, 15);
+            assert!(!c.contains(bad), "{bad:?} leaked into {c}");
+            assert!(c.starts_with("NE_VERSION=''\n"), "{c}");
+        }
+    }
+
+    #[test]
+    fn a_zero_freshness_window_is_clamped_to_one_minute() {
+        assert!(probe_command("1.0", 0).contains("NE_FRESH_MINS=1\n"));
     }
 }
