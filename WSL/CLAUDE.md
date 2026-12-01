@@ -2266,7 +2266,24 @@ counts as off call. Spec:
   refusal says only that no vault password was available and to enter it in
   the box, and `nothing_the_app_shows_for_the_batch_driver_names_the_windows_credential`
   scans the driver, refusal, gate and dialog paths. Missing from both = that
-  batch refuses, never prompts. It is read only
+  batch refuses, never prompts.
+  - **The box only counts for the environment it was typed for.** The
+    password is per environment, so the box is used only when the dialog's
+    environment (`node.env_name`) equals the batch's, trimmed and
+    case-insensitive; a dialog with no environment chosen never matches.
+    Otherwise the box is treated as empty: a listed user falls through to the
+    Windows credential, everyone else is refused. Without this a DEV2
+    password left in the box was tried on a DEV1 incident, failed twice and
+    escalated, and the correct stored DEV1 credential was never read
+    (`the_box_counts_only_for_the_environment_it_was_typed_for`).
+  - **Reaching the box needs BOTH `node_exporter_fix.allowed_users` and
+    `agent_remediation.allowed_users`**: the box lives in the Fix Missing
+    Agent Info dialog, which `agent_remediation` gates.
+  - **Scripts -> Ansible Deploy and Fix Missing Agent Info share one dialog
+    slot** (`agent_rem_dialog`): opening either while the other is open
+    replaces it with a fresh dialog and an empty box. The same environment
+    rule applies to the Ansible-only dialog; there is no special case.
+  - None of this is said in the app's UI. It is read only
   in the driver, typed only into the bastion tab (base64), and **secret
   steps are masked in the log**: `run_script_worker` logs every step through
   `step_log_text`, which shows a step beginning with a space (the

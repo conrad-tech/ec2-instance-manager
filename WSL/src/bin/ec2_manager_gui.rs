@@ -2479,16 +2479,25 @@ mod gui {
     }
 
     /// Where a batch's vault password comes from: the Fix Missing Agent Info
-    /// "Ansible vault password" box first, as typed (blank = absent), then
-    /// `store` (the Windows credential lookup), but ONLY when the user is on
-    /// `node_exporter_fix.windows_credential_users` — otherwise `store` is
-    /// never called. A blank stored value is no password.
+    /// "Ansible vault password" box first, as typed (blank = absent), but
+    /// only when `box_env` (the dialog's environment) is the batch's own --
+    /// trimmed, ASCII-case-insensitive; no environment chosen never matches --
+    /// because the password is per environment and a box typed for DEV2 must
+    /// not be tried on DEV1. Then `store` (the Windows credential lookup),
+    /// but ONLY when the user is on `node_exporter_fix.windows_credential_users`
+    /// -- otherwise `store` is never called. A blank stored value is no
+    /// password.
     fn ne_vault_password_source(
         box_value: Option<&str>,
+        box_env: Option<&str>,
+        batch_env: &str,
         listed_for_credential: bool,
         store: impl FnOnce() -> Option<String>,
     ) -> Option<String> {
-        if let Some(b) = box_value.filter(|b| !b.trim().is_empty()) {
+        let same_env = box_env
+            .map(str::trim)
+            .is_some_and(|e| !e.is_empty() && e.eq_ignore_ascii_case(batch_env.trim()));
+        if let Some(b) = box_value.filter(|b| same_env && !b.trim().is_empty()) {
             return Some(b.to_string());
         }
         if !listed_for_credential {
@@ -2510,7 +2519,8 @@ mod gui {
         let Some(password) = i.vault_password.clone().filter(|p| !p.is_empty()) else {
             return Err(format!(
                 "no Ansible vault password was available for {env_upper}: enter it in the \
-                 Fix Missing Agent Info 'Ansible vault password' box"
+                 Fix Missing Agent Info 'Ansible vault password' box, with that dialog's \
+                 environment set to {env_upper}"
             ));
         };
         let Some(bastion_id) = i
@@ -23527,11 +23537,17 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 .unwrap_or_else(|| self.config.resolve_ssh_user(&profile_id, env));
             let saved_primary = self.config.bastion_selection(&profile_id, env).map(|(p, _)| p);
             // The dialog's box first (kept while the dialog is open or
-            // minimized); the stored one only for a listed user.
-            let box_value: Option<String> =
-                self.agent_rem_dialog.as_ref().map(|d| d.node.vault_password.clone());
+            // minimized), only if typed for this environment; the stored one
+            // only for a listed user.
+            let (box_value, box_env): (Option<String>, Option<String>) = self
+                .agent_rem_dialog
+                .as_ref()
+                .map(|d| (d.node.vault_password.clone(), d.node.env_name.clone()))
+                .unzip();
             let vault_password = ne_vault_password_source(
                 box_value.as_deref(),
+                box_env.as_deref(),
+                env,
                 self.node_exporter_windows_credential,
                 || ec2_manager::jsm_auth::ansible_vault_password(env),
             );
@@ -85194,9 +85210,11 @@ fed_expire = 4000000000
         #[test]
         fn the_vault_password_comes_from_the_box_first_then_the_store_for_listed_users() {
             use std::cell::Cell;
-            // The box wins, even for a listed user; the store is not read.
+            let dev1 = Some("DEV1");
+            // The box, typed for this environment, wins even for a listed
+            // user; the store is not read.
             let called = Cell::new(false);
-            let got = ne_vault_password_source(Some(" box pw "), true, || {
+            let got = ne_vault_password_source(Some(" box pw "), dev1, "DEV1", true, || {
                 called.set(true);
                 Some("stored".to_string())
             });
@@ -85204,12 +85222,12 @@ fed_expire = 4000000000
             assert!(!called.get());
             // Blank or absent box, listed user: the store.
             for b in [None, Some(""), Some("   ")] {
-                let got = ne_vault_password_source(b, true, || Some("stored".to_string()));
+                let got = ne_vault_password_source(b, dev1, "DEV1", true, || Some("stored".to_string()));
                 assert_eq!(got.as_deref(), Some("stored"));
-                assert_eq!(ne_vault_password_source(b, true, || None), None, "nothing stored");
+                assert_eq!(ne_vault_password_source(b, dev1, "DEV1", true, || None), None, "nothing stored");
                 // Not listed: never even asked.
                 let called = Cell::new(false);
-                let got = ne_vault_password_source(b, false, || {
+                let got = ne_vault_password_source(b, dev1, "DEV1", false, || {
                     called.set(true);
                     Some("stored".to_string())
                 });
@@ -85217,7 +85235,45 @@ fed_expire = 4000000000
                 assert!(!called.get(), "an unlisted user never reaches the store");
             }
             // A blank value from the store is no password.
-            assert_eq!(ne_vault_password_source(None, true, || Some(" ".to_string())), None);
+            assert_eq!(ne_vault_password_source(None, dev1, "DEV1", true, || Some(" ".to_string())), None);
+        }
+
+        #[test]
+        fn the_box_counts_only_for_the_environment_it_was_typed_for() {
+            use std::cell::Cell;
+            // Case- and whitespace-insensitive match: the box is used, the
+            // store never read.
+            for (box_env, batch_env) in [("DEV1", "DEV1"), (" dev1 ", "DEV1"), ("Dev1", " dev1")] {
+                let called = Cell::new(false);
+                let got = ne_vault_password_source(Some("pw1"), Some(box_env), batch_env, true, || {
+                    called.set(true);
+                    Some("stored".to_string())
+                });
+                assert_eq!(got.as_deref(), Some("pw1"), "{box_env:?} vs {batch_env:?}");
+                assert!(!called.get());
+            }
+            // Another environment's box, or a dialog with no environment
+            // chosen, is as if the box were empty.
+            for box_env in [Some("DEV2"), None, Some(""), Some("  "), Some("DEV10")] {
+                let got = ne_vault_password_source(Some("pw2"), box_env, "DEV1", true, || {
+                    Some("stored-dev1".to_string())
+                });
+                assert_eq!(got.as_deref(), Some("stored-dev1"), "listed: the store, {box_env:?}");
+                let called = Cell::new(false);
+                let got = ne_vault_password_source(Some("pw2"), box_env, "DEV1", false, || {
+                    called.set(true);
+                    Some("stored-dev1".to_string())
+                });
+                assert_eq!(got, None, "unlisted: refused, {box_env:?}");
+                assert!(!called.get(), "unlisted never reaches the store");
+            }
+            // A blank box for the matching environment is absent too.
+            let got = ne_vault_password_source(Some("  "), Some("DEV1"), "DEV1", true, || Some("s".to_string()));
+            assert_eq!(got.as_deref(), Some("s"));
+            assert_eq!(ne_vault_password_source(Some(""), Some("DEV1"), "DEV1", false, || None), None);
+            // The driver hands over the dialog's own environment.
+            let start_fn = method_body(ne_prod_src(), "fn start_node_exporter_batch(");
+            assert!(start_fn.contains("node.env_name"), "the box's environment is passed in");
         }
 
         #[test]
