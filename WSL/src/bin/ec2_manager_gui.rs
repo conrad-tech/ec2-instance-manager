@@ -167,6 +167,29 @@ mod gui {
         outbound: Vec<SgRule>,
     }
 
+    /// One network interface attached to the instance shown on the Details
+    /// tab, flattened for display.
+    #[derive(Clone, Debug)]
+    struct NetworkInterfaceInfo {
+        interface_id: String,
+        device_index: Option<i64>,
+        description: String,
+        status: String,
+        interface_type: String,
+        mac: String,
+        subnet_id: String,
+        vpc_id: String,
+        /// Primary first; secondaries are suffixed `(secondary)`.
+        private_ips: Vec<String>,
+        private_dns: Option<String>,
+        public_ip: Option<String>,
+        ipv6: Vec<String>,
+        /// `name (sg-id)`.
+        security_groups: Vec<String>,
+        source_dest_check: Option<bool>,
+        delete_on_termination: Option<bool>,
+    }
+
     /// One rule *as a row*: the API models a permission as a protocol and port
     /// range with a list of sources, and the console renders one line per
     /// source. So does this — a rule showing only the first CIDR would hide
@@ -217,6 +240,9 @@ mod gui {
         security_groups: Vec<SecurityGroupInfo>,
         security_groups_loading: bool,
         security_groups_error: Option<String>,
+        network_interfaces: Vec<NetworkInterfaceInfo>,
+        network_interfaces_loading: bool,
+        network_interfaces_error: Option<String>,
     }
 
     /// One target group's Details tab state.
@@ -903,6 +929,12 @@ mod gui {
         SecurityGroupResult {
             instance_id: String,
             groups: std::result::Result<Vec<SecurityGroupInfo>, String>,
+        },
+        /// The instance's network interfaces. Its own event for the same
+        /// reason as the two above: a failure here must not blank them.
+        NetworkInterfaceResult {
+            instance_id: String,
+            interfaces: std::result::Result<Vec<NetworkInterfaceInfo>, String>,
         },
         /// One account's target group list landed. Separate from the health
         /// event because they are different calls needing different IAM
@@ -33515,6 +33547,36 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                             None => {}
                         }
                     }
+                    ProcEvent::NetworkInterfaceResult {
+                        instance_id,
+                        interfaces,
+                    } => {
+                        let mut note: Option<(bool, String)> = None;
+                        if let Some(st) = self.instance_details.get_mut(&instance_id) {
+                            st.network_interfaces_loading = false;
+                            match interfaces {
+                                Ok(nics) => {
+                                    note = Some((
+                                        false,
+                                        format!("fetched {} network interface(s)", nics.len()),
+                                    ));
+                                    st.network_interfaces = nics;
+                                }
+                                Err(err) => {
+                                    note = Some((
+                                        true,
+                                        format!("network interface fetch failed: {err}"),
+                                    ));
+                                    st.network_interfaces_error = Some(err);
+                                }
+                            }
+                        }
+                        match note {
+                            Some((true, msg)) => self.log_error(msg),
+                            Some((false, msg)) => self.log_info(msg),
+                            None => {}
+                        }
+                    }
                     ProcEvent::TargetGroupList {
                         account_id,
                         cache_key,
@@ -40281,6 +40343,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                         InstanceDetailState {
                                             volumes_loading: true,
                                             security_groups_loading: true,
+                                            network_interfaces_loading: true,
                                             ..Default::default()
                                         },
                                     );
@@ -40311,8 +40374,17 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                             let groups =
                                                 fetch_security_groups(&ctx.profile, &ctx.region, &sg_ids);
                                             let _ = tx.send(ProcEvent::SecurityGroupResult {
-                                                instance_id: iid,
+                                                instance_id: iid.clone(),
                                                 groups,
+                                            });
+                                            let interfaces = fetch_network_interfaces(
+                                                &ctx.profile,
+                                                &ctx.region,
+                                                &iid,
+                                            );
+                                            let _ = tx.send(ProcEvent::NetworkInterfaceResult {
+                                                instance_id: iid,
+                                                interfaces,
                                             });
                                         });
                                     } else {
@@ -40326,8 +40398,10 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                         if let Some(st) = self.instance_details.get_mut(&iid) {
                                             st.volumes_loading = false;
                                             st.security_groups_loading = false;
+                                            st.network_interfaces_loading = false;
                                             st.volumes_error = Some(err.clone());
-                                            st.security_groups_error = Some(err);
+                                            st.security_groups_error = Some(err.clone());
+                                            st.network_interfaces_error = Some(err);
                                         }
                                     }
                                     ui.close();
@@ -48534,6 +48608,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 InstanceDetailState {
                     volumes_loading: true,
                     security_groups_loading: true,
+                    network_interfaces_loading: true,
                     ..Default::default()
                 },
             );
@@ -48542,8 +48617,10 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 if let Some(st) = self.instance_details.get_mut(&iid) {
                     st.volumes_loading = false;
                     st.security_groups_loading = false;
+                    st.network_interfaces_loading = false;
                     st.volumes_error = Some(err.clone());
-                    st.security_groups_error = Some(err);
+                    st.security_groups_error = Some(err.clone());
+                    st.network_interfaces_error = Some(err);
                 }
                 return;
             };
@@ -48558,8 +48635,13 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 });
                 let groups = fetch_security_groups(&ctx.profile, &ctx.region, &sg_ids);
                 let _ = tx.send(ProcEvent::SecurityGroupResult {
-                    instance_id: iid,
+                    instance_id: iid.clone(),
                     groups,
+                });
+                let interfaces = fetch_network_interfaces(&ctx.profile, &ctx.region, &iid);
+                let _ = tx.send(ProcEvent::NetworkInterfaceResult {
+                    instance_id: iid,
+                    interfaces,
                 });
             });
         }
@@ -48618,6 +48700,15 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                         rule.protocol, rule.ports, rule.source, rule.description
                                     ));
                                 }
+                            }
+                        }
+                    }
+                    if !st.network_interfaces.is_empty() {
+                        text.push_str("\nNetwork Interfaces:\n");
+                        for nic in &st.network_interfaces {
+                            text.push_str(&format!("  {}\n", nic.interface_id));
+                            for (label, value) in network_interface_rows(nic) {
+                                text.push_str(&format!("    {label}: {value}\n"));
                             }
                         }
                     }
@@ -48771,6 +48862,41 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                     }
                                 });
                         }
+                    }
+                }
+
+                // Network Interfaces section
+                ui.add_space(12.0);
+                ui.heading("Network Interfaces");
+                ui.separator();
+                if st.network_interfaces_loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Fetching network interfaces...");
+                    });
+                } else if let Some(err) = &st.network_interfaces_error {
+                    note_label(ui, egui::Color32::RED, format!("Error: {err}"));
+                } else if st.network_interfaces.is_empty() {
+                    ui.label("No network interfaces found");
+                } else {
+                    for nic in &st.network_interfaces {
+                        ui.add_space(6.0);
+                        let idx = nic
+                            .device_index
+                            .map(|i| format!("eth{i}"))
+                            .unwrap_or_else(|| "-".to_string());
+                        ui.strong(format!("{idx}  {}", nic.interface_id));
+                        egui::Grid::new(format!("nic_grid_{}", nic.interface_id))
+                            .num_columns(2)
+                            .spacing([16.0, 4.0])
+                            .striped(true)
+                            .show(ui, |ui| {
+                                for (label, value) in network_interface_rows(nic) {
+                                    ui.strong(label);
+                                    ui.label(value);
+                                    ui.end_row();
+                                }
+                            });
                     }
                 }
 
@@ -62087,6 +62213,145 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         parse_instance_extras(&parsed)
     }
 
+    /// The label/value rows shown (and copied) for one interface. Rows with
+    /// nothing to say are left out rather than shown as a dash, except the
+    /// ones whose absence is itself an answer (public IP).
+    fn network_interface_rows(nic: &NetworkInterfaceInfo) -> Vec<(&'static str, String)> {
+        fn yes_no(v: Option<bool>) -> String {
+            match v {
+                Some(true) => "Yes".to_string(),
+                Some(false) => "No".to_string(),
+                None => "-".to_string(),
+            }
+        }
+        let join = |v: &[String]| if v.is_empty() { "-".to_string() } else { v.join(", ") };
+        let mut rows: Vec<(&'static str, String)> = Vec::new();
+        if !nic.description.is_empty() {
+            rows.push(("Description", nic.description.clone()));
+        }
+        rows.push(("Status", nic.status.clone()));
+        if !nic.interface_type.is_empty() {
+            rows.push(("Type", nic.interface_type.clone()));
+        }
+        rows.push(("Private IPs", join(&nic.private_ips)));
+        if let Some(dns) = &nic.private_dns {
+            rows.push(("Private DNS", dns.clone()));
+        }
+        rows.push(("Public IP", nic.public_ip.clone().unwrap_or_else(|| "-".to_string())));
+        if !nic.ipv6.is_empty() {
+            rows.push(("IPv6", nic.ipv6.join(", ")));
+        }
+        rows.push(("MAC", nic.mac.clone()));
+        rows.push(("Subnet", nic.subnet_id.clone()));
+        rows.push(("VPC", nic.vpc_id.clone()));
+        rows.push(("Security Groups", join(&nic.security_groups)));
+        rows.push(("Source/Dest Check", yes_no(nic.source_dest_check)));
+        rows.push(("Delete on Termination", yes_no(nic.delete_on_termination)));
+        rows
+    }
+
+    /// Flatten an instance's `NetworkInterfaces` array into what the Details
+    /// tab renders. Anything unexpected yields an empty list, as
+    /// `parse_security_groups` does.
+    fn parse_network_interfaces(raw: &serde_json::Value) -> Vec<NetworkInterfaceInfo> {
+        let Some(items) = raw.as_array() else {
+            return Vec::new();
+        };
+        let mut out: Vec<NetworkInterfaceInfo> = items
+            .iter()
+            .map(|n| {
+                let attachment = n.get("Attachment");
+                // Primary address first: it is the one everything else
+                // means by "the" private IP, and the API's order is arbitrary.
+                let mut addrs: Vec<(bool, String)> = json_array(n, "PrivateIpAddresses")
+                    .iter()
+                    .filter_map(|a| {
+                        let ip = json_str(a, "PrivateIpAddress")?;
+                        let primary = a.get("Primary").and_then(|p| p.as_bool()).unwrap_or(false);
+                        Some((primary, ip))
+                    })
+                    .collect();
+                addrs.sort_by_key(|(primary, _)| !*primary);
+                let primary_entry = json_array(n, "PrivateIpAddresses")
+                    .iter()
+                    .find(|a| a.get("Primary").and_then(|p| p.as_bool()).unwrap_or(false));
+                NetworkInterfaceInfo {
+                    interface_id: json_str(n, "NetworkInterfaceId").unwrap_or_else(|| "-".to_string()),
+                    device_index: attachment
+                        .and_then(|a| a.get("DeviceIndex"))
+                        .and_then(|d| d.as_i64()),
+                    description: json_str(n, "Description").unwrap_or_default(),
+                    status: json_str(n, "Status").unwrap_or_else(|| "-".to_string()),
+                    interface_type: json_str(n, "InterfaceType").unwrap_or_default(),
+                    mac: json_str(n, "MacAddress").unwrap_or_else(|| "-".to_string()),
+                    subnet_id: json_str(n, "SubnetId").unwrap_or_else(|| "-".to_string()),
+                    vpc_id: json_str(n, "VpcId").unwrap_or_else(|| "-".to_string()),
+                    private_ips: addrs
+                        .into_iter()
+                        .map(|(primary, ip)| if primary { ip } else { format!("{ip} (secondary)") })
+                        .collect(),
+                    private_dns: primary_entry.and_then(|a| json_str(a, "PrivateDnsName")),
+                    public_ip: primary_entry
+                        .and_then(|a| a.get("Association"))
+                        .and_then(|a| json_str(a, "PublicIp")),
+                    ipv6: json_array(n, "Ipv6Addresses")
+                        .iter()
+                        .filter_map(|a| json_str(a, "Ipv6Address"))
+                        .collect(),
+                    security_groups: json_array(n, "Groups")
+                        .iter()
+                        .filter_map(|g| {
+                            let id = json_str(g, "GroupId")?;
+                            Some(match json_str(g, "GroupName") {
+                                Some(name) if !name.is_empty() => format!("{name} ({id})"),
+                                _ => id,
+                            })
+                        })
+                        .collect(),
+                    source_dest_check: n.get("SourceDestCheck").and_then(|b| b.as_bool()),
+                    delete_on_termination: attachment
+                        .and_then(|a| a.get("DeleteOnTermination"))
+                        .and_then(|b| b.as_bool()),
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            a.device_index
+                .unwrap_or(i64::MAX)
+                .cmp(&b.device_index.unwrap_or(i64::MAX))
+                .then_with(|| a.interface_id.cmp(&b.interface_id))
+        });
+        out
+    }
+
+    /// The instance's network interfaces, from `describe-instances`. A call
+    /// of its own, like volumes and security groups, so a role that cannot
+    /// read one still sees the others.
+    fn fetch_network_interfaces(
+        profile: &str,
+        region: &str,
+        instance_id: &str,
+    ) -> std::result::Result<Vec<NetworkInterfaceInfo>, String> {
+        let output = aws_command()
+            .args([
+                "ec2", "describe-instances",
+                "--profile", profile,
+                "--region", region,
+                "--instance-ids", instance_id,
+                "--query", "Reservations[0].Instances[0].NetworkInterfaces",
+                "--output", "json",
+            ])
+            .output()
+            .map_err(|e| format!("describe-instances failed: {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("describe-instances error: {}", stderr.trim()));
+        }
+        let parsed: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .map_err(|e| format!("JSON parse error: {e}"))?;
+        Ok(parse_network_interfaces(&parsed))
+    }
+
     /// The rules of the groups attached to the instance.
     ///
     /// No `--query`: the response is flattened in `parse_security_groups`,
@@ -74048,6 +74313,57 @@ drwxr-xr-x 5 user user 4096 Jan 10 12:00 ..
             let (role, groups) = parse_instance_extras(&serde_json::json!({}));
             assert!(role.is_none());
             assert!(groups.is_empty());
+        }
+
+        #[test]
+        fn network_interfaces_flatten_to_one_entry_each_sorted_by_device_index() {
+            let raw = serde_json::json!([
+                {
+                    "NetworkInterfaceId": "eni-bbb",
+                    "Attachment": {"DeviceIndex": 1, "Status": "attached", "DeleteOnTermination": false},
+                    "Status": "in-use",
+                    "MacAddress": "0a:00:00:00:00:02",
+                    "SubnetId": "subnet-2",
+                    "VpcId": "vpc-1",
+                    "SourceDestCheck": false,
+                    "Groups": [{"GroupId": "sg-1", "GroupName": "web"}],
+                    "PrivateIpAddresses": [
+                        {"Primary": false, "PrivateIpAddress": "10.0.0.9"},
+                        {"Primary": true, "PrivateIpAddress": "10.0.0.8",
+                         "PrivateDnsName": "ip-10-0-0-8.ec2.internal",
+                         "Association": {"PublicIp": "3.3.3.3"}}
+                    ],
+                    "Ipv6Addresses": [{"Ipv6Address": "2600::1"}]
+                },
+                {
+                    "NetworkInterfaceId": "eni-aaa",
+                    "Attachment": {"DeviceIndex": 0, "Status": "attached", "DeleteOnTermination": true},
+                    "Status": "in-use",
+                    "Description": "primary"
+                }
+            ]);
+            let nics = parse_network_interfaces(&raw);
+            assert_eq!(nics.len(), 2);
+            assert_eq!(nics[0].interface_id, "eni-aaa");
+            assert_eq!(nics[0].device_index, Some(0));
+            assert_eq!(nics[0].delete_on_termination, Some(true));
+            assert!(nics[0].private_ips.is_empty());
+            let n = &nics[1];
+            assert_eq!(n.interface_id, "eni-bbb");
+            // Primary first, whatever order the API listed them in.
+            assert_eq!(n.private_ips, vec!["10.0.0.8", "10.0.0.9 (secondary)"]);
+            assert_eq!(n.public_ip.as_deref(), Some("3.3.3.3"));
+            assert_eq!(n.private_dns.as_deref(), Some("ip-10-0-0-8.ec2.internal"));
+            assert_eq!(n.ipv6, vec!["2600::1"]);
+            assert_eq!(n.security_groups, vec!["web (sg-1)"]);
+            assert_eq!(n.source_dest_check, Some(false));
+        }
+
+        #[test]
+        fn an_unexpected_network_interface_response_yields_none_not_a_panic() {
+            assert!(parse_network_interfaces(&serde_json::Value::Null).is_empty());
+            assert!(parse_network_interfaces(&serde_json::json!({"a": 1})).is_empty());
+            assert!(parse_network_interfaces(&serde_json::json!([])).is_empty());
         }
 
         // -- pingdom watcher ---------------------------------------------
