@@ -4958,6 +4958,38 @@ features.json (`["*"]` shipped = everyone, by the maintainer's decision, as for
   fixtures shaped from real screenshots, and the dialog/run wiring on source
   scans, not on a real SSM session.
 
+### Fix Duplicate UUID (Scripts menu)
+
+`src/fix_uuid.rs` (pure: bundled script, command, output verdict) plus the
+dialog/worker in the GUI. Runs `assets/scripts/ec2_fix_duplicate_uuid.sh` over
+SSM on every running instance matching an account + id / name /
+`ApplicationName` search (an `ApplicationName: x` button aims at the whole
+group, exact match). AMI-derived secondary volumes share the root disk's XFS
+UUID / vfat ESP ID, which can make `root=UUID=` resolve to the wrong disk.
+Design: `docs/superpowers/specs/2026-12-03-fix-duplicate-uuid-design.md`.
+
+- **Two-key gate, shipped closed:** `duplicate_uuid.enabled` AND a named user
+  in `allowed_users` (`"*"` NOT honoured). The entry is hidden otherwise; the
+  dialog and worker re-check `fix_uuid_enabled`. Its log source (**Fix
+  Duplicate UUID**) is visible only to users named on the list.
+- **Check, then Apply.** Check is the script's dry run. Apply is armed only by
+  `fix_uuid_apply_armed`: a finished Check of exactly the current target ids
+  that found a duplicate (`fix_uuid_check_ok`: every host answered, one has a
+  duplicate), the tick, nothing running. Changing account/search clears the
+  results and the tick; a finished Apply clears both so it needs a new Check.
+- **Empty search targets nothing**, never "the whole account".
+- **A result is read from the script's own `Duplicates found: N changed: M
+  failed/skipped: K` line.** No line (cut-off output, SSM error) is `Failed`,
+  never clean. `failed/skipped > 0` is "needs attention", never ok.
+- **The command decodes the script to a temp file and runs it with stdin on
+  /dev/null** (`fix_uuid::command`), not `| bash`: `dnf`/`xfs_admin` read stdin
+  and would swallow the rest of a piped script.
+- One `exec_remote_command` per host, up to 8 at a time, never retried.
+- The script was repaired from a paste (curly quotes, header lines missing
+  `#`); `the_bundled_script_has_no_curly_quotes` guards that.
+- **Not verified against a real instance** (needs your username on the list,
+  a rebuild, and a box with a duplicate disk).
+
 ### Cassandra Cert (Scripts menu)
 
 Renews the keystore cert on selected Cassandra nodes (`cassandra.sh`, dry run

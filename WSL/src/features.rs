@@ -118,6 +118,8 @@ pub struct Features {
     /// Start / Stop / Restart from the Inventory right-click menu: who may
     /// see the entries.
     pub instance_power: InstancePowerFeature,
+    /// Scripts -> Fix Duplicate UUID: who may run it.
+    pub duplicate_uuid: DuplicateUuidFeature,
     /// Add/Update alert dialog and its poll thread: who may use it.
     pub custom_alerts: CustomAlertsFeature,
     /// Scripts -> Cassandra Cert: who may see it, and its tunables.
@@ -505,6 +507,29 @@ impl InstancePowerFeature {
     /// True when `user` is named on the allow-list.
     pub fn is_allowed_user(&self, user: &str) -> bool {
         user_in_list(&self.allowed_users, user)
+    }
+}
+
+/// The `duplicate_uuid` section of `assets/features.json`.
+///
+/// Gates **Scripts -> Fix Duplicate UUID**, which can rewrite XFS UUIDs and
+/// vfat volume IDs on the secondary disks of the instances it is aimed at.
+/// Both keys are required and `"*"` is **not** honoured, so a stray wildcard
+/// cannot arm it for a site. Ships closed.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct DuplicateUuidFeature {
+    /// Master switch. Shipped false.
+    pub enabled: bool,
+    /// OS usernames named for the feature. `"*"` does not match. Shipped empty.
+    pub allowed_users: Vec<String>,
+}
+
+impl DuplicateUuidFeature {
+    /// True when `user` is named on the list, whether or not the feature is
+    /// enabled. Decides who reads its log lines; see [`names_user`].
+    pub fn is_listed_user(&self, user: &str) -> bool {
+        names_user(&self.allowed_users, user)
     }
 }
 
@@ -1980,6 +2005,8 @@ impl Default for Features {
             // are required by the gate, so a features.json nobody can parse
             // hands out no power to stop a production instance.
             instance_power: InstancePowerFeature::default(),
+            // Derived Default: off, nobody named. Both keys are required.
+            duplicate_uuid: DuplicateUuidFeature::default(),
             // Derived Default: off, nobody allowed. Both are required by the
             // gate, so a features.json nobody can parse hands out no watcher
             // that acknowledges pages.
@@ -2163,6 +2190,18 @@ impl Features {
     /// says.
     pub fn instance_power_enabled_for(&self, user: &str) -> bool {
         self.instance_power.enabled && self.instance_power.is_allowed_user(user)
+    }
+
+    /// Whether Scripts -> Fix Duplicate UUID is offered to `user`: enabled
+    /// AND named (`"*"` does not count).
+    pub fn duplicate_uuid_enabled_for(&self, user: &str) -> bool {
+        self.duplicate_uuid.enabled && self.duplicate_uuid.is_listed_user(user)
+    }
+
+    /// Whether `user` is named on `duplicate_uuid.allowed_users`, enabled or
+    /// not: who reads the feature's log lines.
+    pub fn duplicate_uuid_is_listed_user(&self, user: &str) -> bool {
+        self.duplicate_uuid.is_listed_user(user)
     }
 
     /// Whether the custom-alerts dialog and poll are offered to `user`: the
@@ -2571,6 +2610,56 @@ mod tests {
             "assets/features.json must ship instance_power switched off with \
              an empty allowed_users"
         );
+    }
+
+    // ---- duplicate_uuid ---------------------------------------------
+
+    #[test]
+    fn the_shipped_file_hands_duplicate_uuid_to_nobody() {
+        let f = load();
+        assert!(!f.duplicate_uuid_enabled_for("any.user"));
+        assert!(!f.duplicate_uuid.enabled, "ships switched off");
+        assert!(f.duplicate_uuid.allowed_users.is_empty(), "ships with nobody named");
+    }
+
+    #[test]
+    fn duplicate_uuid_needs_the_flag_and_the_name() {
+        let on: Features = serde_json::from_str(
+            r#"{"duplicate_uuid":{"enabled":true,"allowed_users":["bconrad"]}}"#,
+        )
+        .unwrap();
+        assert!(on.duplicate_uuid_enabled_for("bconrad"));
+        assert!(on.duplicate_uuid_enabled_for("BConrad"), "case-insensitive");
+        assert!(!on.duplicate_uuid_enabled_for("someone.else"));
+        let off: Features = serde_json::from_str(
+            r#"{"duplicate_uuid":{"enabled":false,"allowed_users":["bconrad"]}}"#,
+        )
+        .unwrap();
+        assert!(!off.duplicate_uuid_enabled_for("bconrad"));
+        let empty: Features =
+            serde_json::from_str(r#"{"duplicate_uuid":{"enabled":true,"allowed_users":[]}}"#)
+                .unwrap();
+        assert!(!empty.duplicate_uuid_enabled_for("bconrad"));
+        let star: Features =
+            serde_json::from_str(r#"{"duplicate_uuid":{"enabled":true,"allowed_users":["*"]}}"#)
+                .unwrap();
+        assert!(!star.duplicate_uuid_enabled_for("bconrad"), "wildcard not honoured");
+        assert!(!star.duplicate_uuid_is_listed_user("bconrad"));
+    }
+
+    #[test]
+    fn duplicate_uuid_log_visibility_follows_the_name_not_the_flag() {
+        let f: Features = serde_json::from_str(
+            r#"{"duplicate_uuid":{"enabled":false,"allowed_users":["bconrad"]}}"#,
+        )
+        .unwrap();
+        assert!(f.duplicate_uuid_is_listed_user("bconrad"));
+        assert!(!f.duplicate_uuid_enabled_for("bconrad"));
+    }
+
+    #[test]
+    fn an_unparseable_features_file_hides_duplicate_uuid() {
+        assert!(!Features::default().duplicate_uuid_enabled_for("bconrad"));
     }
 
     // ---- custom_alerts ----------------------------------------------

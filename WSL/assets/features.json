@@ -301,6 +301,11 @@
     "enabled": false,
     "allowed_users": []
   },
+  "_duplicate_uuid_comment": "Scripts -> Fix Duplicate UUID: runs the duplicate-UUID fixer over SSM on every running instance matching an ApplicationName (or one instance id) in a chosen account. A Check (dry run) reports secondary disks whose XFS UUID or vfat ESP ID duplicates the root disk's; Apply regenerates those IDs on the secondary disk only. It rewrites disk identifiers, so BOTH keys are required: set enabled to true AND name the OS username in allowed_users ([] = nobody; \"*\" is NOT honoured). Shipped closed, so the menu entry is hidden until an admin opts users in and rebuilds. Live mode only.",
+  "duplicate_uuid": {
+    "enabled": false,
+    "allowed_users": []
+  },
   "_cassandra_cert_comment": "Scripts -> Cassandra Cert: renew (and roll back) the keystore cert on selected Cassandra nodes, then restart them all at once. A cluster-wide restart, so BOTH keys are required: set enabled to true AND name the OS username in allowed_users ([\"*\"] = everyone, [] = nobody). Shipped closed. parameters lists the four SSM parameter path templates; each must contain the literal $env_domain, which is replaced with the environment's domain from accounts.json (its \"domain\" field) exactly as written, with nothing lowercased or appended, e.g. /cloudplatform/account/certificate/$env_domain/... (the dialog reads only their last-modified time, never their values). cassandra.sh is always passed -d <domain> with that same domain. An environment with no domain in accounts.json (including every environment added through Manage Accounts) cannot run an update; rollback does not need the domain. restart_stable_secs is how long a node must stay active after the restart (default 60); restart_ceiling_secs is how long it has to get there (default 300).",
   "cassandra_cert": {
     "enabled": false,

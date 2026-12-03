@@ -585,6 +585,10 @@ mod gui {
         /// about whether it came up. Its own source so only the people named
         /// on `node_exporter_fix.allowed_users` read which hosts were touched.
         NodeExporter,
+        /// Scripts -> Fix Duplicate UUID: which hosts were checked or had
+        /// their disk IDs rewritten. Its own source so only the people named
+        /// on `duplicate_uuid.allowed_users` read it.
+        DuplicateUuid,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -621,6 +625,7 @@ mod gui {
         disk_grow: bool,
         agent_remediation: bool,
         node_exporter: bool,
+        duplicate_uuid: bool,
     }
 
     impl OnCallFilters {
@@ -640,6 +645,7 @@ mod gui {
                 || self.disk_grow
                 || self.agent_remediation
                 || self.node_exporter
+                || self.duplicate_uuid
         }
 
         fn includes(self, source: LogSource) -> bool {
@@ -660,6 +666,7 @@ mod gui {
                 LogSource::DiskGrow => self.disk_grow,
                 LogSource::AgentRemediation => self.agent_remediation,
                 LogSource::NodeExporter => self.node_exporter,
+                LogSource::DuplicateUuid => self.duplicate_uuid,
                 LogSource::App => false,
             }
         }
@@ -712,6 +719,9 @@ mod gui {
             if self.node_exporter {
                 picked.push("Node Exporter");
             }
+            if self.duplicate_uuid {
+                picked.push("Fix Duplicate UUID");
+            }
             if picked.is_empty() {
                 // Renamed from "On-Call" when Jira and Alerts joined it: a
                 // dropdown that narrows to a Jira ticket is not an on-call
@@ -759,6 +769,7 @@ mod gui {
         disk_grow: bool,
         agent_remediation: bool,
         node_exporter: bool,
+        duplicate_uuid: bool,
     }
 
     impl LogVisibility {
@@ -798,6 +809,9 @@ mod gui {
                 // Named on the list, `"*"` not honoured, `enabled` not
                 // consulted: the same rule as the watchers above.
                 node_exporter: features.node_exporter_fix.is_listed_user(user),
+                // Named on the list, `"*"` not honoured, `enabled` not
+                // consulted: the same rule as the watchers above.
+                duplicate_uuid: features.duplicate_uuid_is_listed_user(user),
             }
         }
 
@@ -819,6 +833,7 @@ mod gui {
                 LogSource::DiskGrow => self.disk_grow,
                 LogSource::AgentRemediation => self.agent_remediation,
                 LogSource::NodeExporter => self.node_exporter,
+                LogSource::DuplicateUuid => self.duplicate_uuid,
             }
         }
 
@@ -839,6 +854,7 @@ mod gui {
                 || self.disk_grow
                 || self.agent_remediation
                 || self.node_exporter
+                || self.duplicate_uuid
         }
     }
 
@@ -2059,6 +2075,139 @@ mod gui {
                 .then_with(|| a.env_label.cmp(&b.env_label))
         });
         out
+    }
+
+    /// One host in Scripts -> Fix Duplicate UUID.
+    #[derive(Clone, Debug, PartialEq)]
+    enum FixUuidState {
+        Pending,
+        Running,
+        Done(ec2_manager::fix_uuid::HostOutcome),
+        Failed(String),
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct FixUuidHostRow {
+        id: String,
+        state: FixUuidState,
+    }
+
+    enum FixUuidEvent {
+        Host { generation: u64, id: String, state: FixUuidState },
+    }
+
+    /// Modal state for "Scripts -> Fix Duplicate UUID".
+    #[derive(Default)]
+    struct FixUuidDialog {
+        /// Account (config profile_id) the targets are searched in.
+        profile_id: String,
+        /// Instance id, name or ApplicationName, as typed.
+        query: String,
+        /// An `ApplicationName` picked from the list: every running instance
+        /// in the account carrying exactly that value. Typing clears it.
+        app_pick: Option<String>,
+        /// The last run's per-host results.
+        rows: Vec<FixUuidHostRow>,
+        /// The target ids a finished, fully-answered Check covered.
+        checked_ids: Option<Vec<String>>,
+        /// The separate tick Apply needs.
+        tick: bool,
+        /// Whether the run in flight (or last finished) was an Apply.
+        last_apply: bool,
+        generation: u64,
+        /// Hosts of the current run that have not answered yet.
+        pending: usize,
+        rx: Option<mpsc::Receiver<FixUuidEvent>>,
+        error: Option<String>,
+    }
+
+    /// The most hosts one run talks to at once.
+    const FIX_UUID_CONCURRENCY: usize = 8;
+    /// One host's wait for the script (a `dnf install` of mtools can be slow).
+    const FIX_UUID_SSM_TIMEOUT: Duration = Duration::from_secs(300);
+
+    /// The running instances of `profile_id` a search aims at. Nothing is a
+    /// target until something is typed or an application is picked: an empty
+    /// box must never mean "every instance in the account". An exact id wins
+    /// over substring matches; otherwise id, name and `ApplicationName` are
+    /// case-insensitive substrings. A picked application matches exactly.
+    fn fix_uuid_matches(
+        all: &[DiskScriptCandidate],
+        profile_id: &str,
+        query: &str,
+        app_pick: Option<&str>,
+    ) -> Vec<DiskScriptCandidate> {
+        let q = query.trim().to_ascii_lowercase();
+        let in_account = all.iter().filter(|c| c.profile_id == profile_id);
+        let mut out: Vec<DiskScriptCandidate> = if let Some(app) = app_pick {
+            in_account
+                .filter(|c| c.application.trim().eq_ignore_ascii_case(app.trim()))
+                .cloned()
+                .collect()
+        } else if q.is_empty() {
+            Vec::new()
+        } else {
+            let in_account: Vec<&DiskScriptCandidate> = in_account.collect();
+            if in_account.iter().any(|c| c.id.to_ascii_lowercase() == q) {
+                in_account.into_iter().filter(|c| c.id.to_ascii_lowercase() == q).cloned().collect()
+            } else {
+                in_account
+                    .into_iter()
+                    .filter(|c| {
+                        c.id.to_ascii_lowercase().contains(&q)
+                            || c.name.to_ascii_lowercase().contains(&q)
+                            || c.application.to_ascii_lowercase().contains(&q)
+                    })
+                    .cloned()
+                    .collect()
+            }
+        };
+        out.sort_by(|a, b| {
+            a.application
+                .to_ascii_lowercase()
+                .cmp(&b.application.to_ascii_lowercase())
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        out
+    }
+
+    /// A Check is good enough to arm Apply: every host answered (none failed
+    /// or is still out) and at least one has a duplicate to fix.
+    fn fix_uuid_check_ok(rows: &[FixUuidHostRow]) -> bool {
+        use ec2_manager::fix_uuid::HostOutcome;
+        !rows.is_empty()
+            && rows.iter().all(|r| {
+                matches!(
+                    r.state,
+                    FixUuidState::Done(HostOutcome::Clean | HostOutcome::Found { .. })
+                )
+            })
+            && rows
+                .iter()
+                .any(|r| matches!(r.state, FixUuidState::Done(HostOutcome::Found { .. })))
+    }
+
+    /// Apply is armed only for a Check of exactly the current targets that
+    /// found something to fix, with the tick set and nothing running.
+    /// `check_ok` is [`fix_uuid_check_ok`] of that Check's rows.
+    fn fix_uuid_apply_armed(
+        checked_ids: &Option<Vec<String>>,
+        current_ids: &[String],
+        check_ok: bool,
+        tick: bool,
+        busy: bool,
+    ) -> bool {
+        let sorted = |v: &[String]| {
+            let mut v = v.to_vec();
+            v.sort();
+            v
+        };
+        check_ok
+            && tick
+            && !busy
+            && !current_ids.is_empty()
+            && checked_ids.as_ref().is_some_and(|c| sorted(c) == sorted(current_ids))
     }
 
     /// What the check's worker thread tells the dialog.
@@ -13072,6 +13221,10 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         refresh_generation: u64,
         /// Profiles currently being refreshed in background threads
         refreshing_profiles: HashMap<String, u64>,
+        /// When each in-flight refresh started, so one whose thread died
+        /// without reporting can be reaped instead of blocking every later
+        /// refresh (and the whole queue) for the life of the app.
+        refresh_started: HashMap<String, Instant>,
         /// Profiles waiting to be refreshed. Drained one at a time by
         /// `pump_refresh_queue` so a bulk refresh never floods the
         /// throttled AWS API. Each entry is (profile_id, force).
@@ -13212,6 +13365,11 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         vault_health_enabled: bool,
         /// Active "Scripts -> Disk Utilization Check" dialog, if any.
         disk_script_dialog: Option<DiskScriptDialog>,
+        /// Active "Scripts -> Fix Duplicate UUID" dialog, if any.
+        fix_uuid_dialog: Option<FixUuidDialog>,
+        /// Build-time gate for the entry: `duplicate_uuid` enabled and the OS
+        /// user named. The entry, dialog and worker all read it.
+        fix_uuid_enabled: bool,
         /// Whether the Disk Utilization Check entry is shown, set from
         /// `DISK_SCRIPT_VISIBLE`. Nothing in features.json controls it.
         disk_script_enabled: bool,
@@ -14377,6 +14535,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 refreshing: false,
                 refresh_generation: 0,
                 refreshing_profiles: HashMap::new(),
+                refresh_started: HashMap::new(),
                 refresh_queue: VecDeque::new(),
                 refresh_pause_until: None,
                 profile_inventory_cache: HashMap::new(),
@@ -14448,6 +14607,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 agent_rem_run_seq: 0,
                 agent_rem_node_run: None,
                 disk_script_enabled: DISK_SCRIPT_VISIBLE,
+                fix_uuid_dialog: None,
+                fix_uuid_enabled: features
+                    .duplicate_uuid_enabled_for(&ec2_manager::features::current_os_user()),
                 vault_iam_enabled: features
                     .vault_iam_enabled_for(&ec2_manager::features::current_os_user()),
                 vault_iam_delete_enabled: features.vault_iam_delete_enabled_for(
@@ -16095,6 +16257,10 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             self.log_from(LogSource::DiskGrow, level, message);
         }
 
+        fn log_duplicate_uuid(&mut self, level: LogLevel, message: impl Into<String>) {
+            self.log_from(LogSource::DuplicateUuid, level, message);
+        }
+
         fn log_node_exporter(&mut self, level: LogLevel, message: impl Into<String>) {
             self.log_from(LogSource::NodeExporter, level, message);
         }
@@ -16372,6 +16538,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         /// pump the queue. `front` = true puts it ahead of pending bulk
         /// refreshes (used for the account the user is looking at).
         fn enqueue_refresh(&mut self, profile_id: &str, force: bool, front: bool) {
+            self.reap_stuck_refreshes();
             // Skip if it's already refreshing or already queued — a
             // duplicate (Refresh All, or switching A → B → A) just wastes
             // a throttled API call.
@@ -16390,6 +16557,57 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 self.refresh_queue.push_back(entry);
             }
             self.pump_refresh_queue();
+        }
+
+        /// Drop in-flight entries that have outlived any plausible refresh
+        /// (3 attempts of a describe plus pauses is well under this). A thread
+        /// that died without sending its event would otherwise leave its
+        /// profile "refreshing" forever: every later Refresh for it is
+        /// skipped as a duplicate and `pump_refresh_queue` never runs
+        /// anything, because it only starts work while none is in flight.
+        fn reap_stuck_refreshes(&mut self) {
+            const STUCK_AFTER: Duration = Duration::from_secs(300);
+            let stuck: Vec<String> = self
+                .refresh_started
+                .iter()
+                .filter(|(_, at)| at.elapsed() > STUCK_AFTER)
+                .map(|(p, _)| p.clone())
+                .collect();
+            for pid in stuck {
+                self.refresh_started.remove(&pid);
+                if self.refreshing_profiles.remove(&pid).is_some() {
+                    self.log_warn(format!(
+                        "refresh for profile={pid} never reported back; \
+                         dropping it so new refreshes can run"
+                    ));
+                }
+            }
+            if self.refreshing_profiles.is_empty() {
+                self.refreshing = false;
+            }
+        }
+
+        /// A Refresh / Refresh All press. Unlike background refreshes it is
+        /// never held back by the post-connect pause, and it always says what
+        /// happened: a press that is silently skipped looks exactly like a
+        /// button that does nothing.
+        fn user_refresh(&mut self, all: bool) {
+            self.refresh_pause_until = None;
+            self.reap_stuck_refreshes();
+            let already = self
+                .selected_profile
+                .as_ref()
+                .map(|p| self.refreshing_profiles.contains_key(p))
+                .unwrap_or(false);
+            if all {
+                self.refresh_all_authenticated(true);
+            } else {
+                self.refresh_context_and_inventory(true);
+            }
+            if already {
+                self.refreshing = true;
+                self.message = "Already refreshing this account...".to_string();
+            }
         }
 
         /// Start queued refreshes one at a time. Running a single refresh
@@ -16424,6 +16642,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             let gen = self.refresh_generation;
             let pid = profile_id.to_string();
             self.refreshing_profiles.insert(pid.clone(), gen);
+            self.refresh_started.insert(pid.clone(), Instant::now());
 
             // If this is the selected profile, show loading indicator
             if self.selected_profile.as_deref() == Some(profile_id) {
@@ -28451,6 +28670,423 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             });
         }
 
+        /// Open "Scripts -> Fix Duplicate UUID". Priming the accounts'
+        /// inventories is what makes their instances findable.
+        fn open_fix_uuid_dialog(&mut self) {
+            if self.reveal_if_minimized("fix_uuid") {
+                return;
+            }
+            if !self.fix_uuid_enabled {
+                return;
+            }
+            let (profile_id, _) = self.default_script_environment();
+            self.fix_uuid_dialog = Some(FixUuidDialog { profile_id, ..Default::default() });
+        }
+
+        /// Run the script (Check, or Apply when `apply`) on every target.
+        /// Apply is refused here unless it is armed, whatever the button did.
+        /// One `exec_remote_command` per host, never retried.
+        fn start_fix_uuid_run(
+            &mut self,
+            dlg: &mut FixUuidDialog,
+            targets: &[DiskScriptCandidate],
+            apply: bool,
+        ) {
+            if !self.fix_uuid_enabled || dlg.rx.is_some() || targets.is_empty() {
+                return;
+            }
+            let ids: Vec<String> = targets.iter().map(|t| t.id.clone()).collect();
+            if apply
+                && !fix_uuid_apply_armed(
+                    &dlg.checked_ids,
+                    &ids,
+                    fix_uuid_check_ok(&dlg.rows),
+                    dlg.tick,
+                    false,
+                )
+            {
+                dlg.error = Some("Run a Check on exactly these instances first, then tick the box.".to_string());
+                return;
+            }
+            let Some(aws) = self
+                .profile_inventory_cache
+                .get(&dlg.profile_id)
+                .map(|(_, c)| c.clone())
+            else {
+                dlg.error = Some("no AWS context for that account".to_string());
+                return;
+            };
+            if aws.mode != Mode::Live {
+                dlg.error = Some("Live mode only: this profile is Sim.".to_string());
+                return;
+            }
+            if let Some(warn) = self.script_env_auth_warning(&dlg.profile_id) {
+                dlg.error = Some(warn);
+                return;
+            }
+            // Only once every refusal above has passed: a refused start must
+            // not leave the chip pulsing "running" for ever.
+            self.dock.set_running("fix_uuid");
+            dlg.error = None;
+            dlg.generation += 1;
+            dlg.last_apply = apply;
+            dlg.pending = targets.len();
+            dlg.checked_ids = None;
+            dlg.tick = false;
+            dlg.rows = targets
+                .iter()
+                .map(|t| FixUuidHostRow { id: t.id.clone(), state: FixUuidState::Pending })
+                .collect();
+            let (tx, rx) = mpsc::channel();
+            dlg.rx = Some(rx);
+            self.log_duplicate_uuid(
+                LogLevel::Warn,
+                format!(
+                    "fix duplicate uuid: {} on {} instance(s)",
+                    if apply { "APPLY" } else { "check" },
+                    targets.len()
+                ),
+            );
+            let command = ec2_manager::fix_uuid::command(apply);
+            let generation = dlg.generation;
+            let queue = Arc::new(Mutex::new(ids.into_iter().collect::<std::collections::VecDeque<String>>()));
+            for _ in 0..targets.len().min(FIX_UUID_CONCURRENCY) {
+                let (queue, tx, aws, command) = (queue.clone(), tx.clone(), aws.clone(), command.clone());
+                let egui_ctx = self.egui_ctx.clone();
+                std::thread::spawn(move || loop {
+                    let Some(id) = queue.lock().ok().and_then(|mut q| q.pop_front()) else {
+                        break;
+                    };
+                    let send = |state: FixUuidState| {
+                        let _ = tx.send(FixUuidEvent::Host { generation, id: id.clone(), state });
+                        if let Some(c) = &egui_ctx {
+                            c.request_repaint();
+                        }
+                    };
+                    send(FixUuidState::Running);
+                    if !is_safe_instance_id(&id) {
+                        send(FixUuidState::Failed(format!("refusing {id:?}: not an instance id")));
+                        continue;
+                    }
+                    send(
+                        match exec_remote_command(&None, &aws, &id, &command, FIX_UUID_SSM_TIMEOUT) {
+                            Ok(out) => FixUuidState::Done(ec2_manager::fix_uuid::parse_output(&out, apply)),
+                            Err(e) => FixUuidState::Failed(e),
+                        },
+                    );
+                });
+            }
+        }
+
+        /// A run's last host has answered: settle the chip, the log and the
+        /// Apply arming.
+        fn finish_fix_uuid_run(&mut self, dlg: &mut FixUuidDialog) {
+            dlg.rx = None;
+            let apply = dlg.last_apply;
+            let ok = dlg
+                .rows
+                .iter()
+                .filter(|r| matches!(&r.state, FixUuidState::Done(o) if o.is_ok(apply)))
+                .count();
+            let all_ok = ok == dlg.rows.len();
+            for r in dlg.rows.clone() {
+                let line = match &r.state {
+                    FixUuidState::Done(o) => o.summary(),
+                    FixUuidState::Failed(e) => format!("failed: {e}"),
+                    _ => "no answer".to_string(),
+                };
+                let level = if matches!(&r.state, FixUuidState::Done(o) if o.is_ok(apply)) {
+                    LogLevel::Info
+                } else {
+                    LogLevel::Warn
+                };
+                self.log_duplicate_uuid(level, format!("{}: {line}", r.id));
+            }
+            if apply {
+                // The disks changed: what was checked no longer holds.
+                dlg.tick = false;
+                dlg.checked_ids = None;
+            } else if fix_uuid_check_ok(&dlg.rows) {
+                dlg.checked_ids = Some(dlg.rows.iter().map(|r| r.id.clone()).collect());
+            }
+            let detail = format!("{ok} of {} hosts ok", dlg.rows.len());
+            self.dock.report(
+                "fix_uuid",
+                if all_ok { DockStatus::Good } else { DockStatus::Bad },
+                &detail,
+            );
+        }
+
+        /// Render the "Scripts -> Fix Duplicate UUID" modal.
+        fn render_fix_uuid_dialog(&mut self, ctx: &egui::Context) {
+            let Some(mut dlg) = self.fix_uuid_dialog.take() else {
+                return;
+            };
+            // Re-checked every frame, like the other gated dialogs.
+            if !self.fix_uuid_enabled {
+                return;
+            }
+            // Drain before deciding to hide: a minimized dialog still learns
+            // its outcome.
+            let mut events = Vec::new();
+            if let Some(rx) = &dlg.rx {
+                while let Ok(e) = rx.try_recv() {
+                    events.push(e);
+                }
+            }
+            for FixUuidEvent::Host { generation, id, state } in events {
+                if generation != dlg.generation {
+                    continue;
+                }
+                let finished = matches!(state, FixUuidState::Done(_) | FixUuidState::Failed(_));
+                if let Some(r) = dlg.rows.iter_mut().find(|r| r.id == id) {
+                    r.state = state;
+                }
+                if finished {
+                    dlg.pending = dlg.pending.saturating_sub(1);
+                }
+            }
+            if dlg.rx.is_some() && dlg.pending == 0 {
+                self.finish_fix_uuid_run(&mut dlg);
+            }
+            if !self.dock.begin("fix_uuid", "Scripts \u{2014} Fix Duplicate UUID") {
+                self.fix_uuid_dialog = Some(dlg);
+                return;
+            }
+
+            let all = self.disk_script_candidates();
+            let accounts: Vec<(String, String)> = {
+                let mut v: Vec<(String, String)> = self
+                    .profile_inventory_cache
+                    .keys()
+                    .map(|id| (id.clone(), self.profile_display_name(id)))
+                    .collect();
+                v.sort_by(|a, b| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()));
+                v
+            };
+            let targets = fix_uuid_matches(&all, &dlg.profile_id, &dlg.query, dlg.app_pick.as_deref());
+            let current_ids: Vec<String> = targets.iter().map(|t| t.id.clone()).collect();
+            let busy = dlg.rx.is_some();
+            // Results belong to the targets they were read from.
+            if !busy {
+                let mut shown: Vec<String> = dlg.rows.iter().map(|r| r.id.clone()).collect();
+                let mut now = current_ids.clone();
+                shown.sort();
+                now.sort();
+                if shown != now {
+                    dlg.rows.clear();
+                    dlg.checked_ids = None;
+                    dlg.tick = false;
+                }
+            }
+            let live = self
+                .profile_inventory_cache
+                .get(&dlg.profile_id)
+                .is_some_and(|(_, c)| c.mode == Mode::Live);
+            let auth_warning = self.script_env_auth_warning(&dlg.profile_id);
+            let armed = fix_uuid_apply_armed(
+                &dlg.checked_ids,
+                &current_ids,
+                fix_uuid_check_ok(&dlg.rows),
+                dlg.tick,
+                busy,
+            );
+            let check_done_ok = dlg.checked_ids.is_some();
+
+            let mut window_open = true;
+            let mut do_check = false;
+            let mut do_apply = false;
+            let mut minimize = false;
+            let amber = egui::Color32::from_rgb(220, 150, 60);
+            let red = egui::Color32::from_rgb(220, 80, 80);
+            let green = egui::Color32::from_rgb(60, 190, 90);
+            let apply_run = dlg.last_apply;
+
+            egui::Window::new("Scripts — Fix Duplicate UUID")
+                .id(egui::Id::new("fix_uuid"))
+                .collapsible(false)
+                .resizable(true)
+                .open(&mut window_open)
+                .pivot(egui::Align2::CENTER_CENTER)
+                .default_pos(ctx.content_rect().center())
+                .default_width(720.0)
+                .show(ctx, |ui| {
+                    minimize |= minimize_row(ui);
+                    ui.add_enabled_ui(!busy, |ui| {
+                        egui::Grid::new("fix_uuid_grid")
+                            .num_columns(2)
+                            .spacing([10.0, 8.0])
+                            .show(ui, |ui| {
+                                ui.label("Account:");
+                                let shown = accounts
+                                    .iter()
+                                    .find(|(id, _)| *id == dlg.profile_id)
+                                    .map(|(_, n)| n.clone())
+                                    .unwrap_or_else(|| "Select…".to_string());
+                                egui::ComboBox::from_id_salt("fix_uuid_account")
+                                    .selected_text(shown)
+                                    .width(360.0)
+                                    .show_ui(ui, |ui| {
+                                        for (id, name) in &accounts {
+                                            if ui.selectable_label(*id == dlg.profile_id, name).clicked() {
+                                                dlg.profile_id = id.clone();
+                                                dlg.app_pick = None;
+                                                dlg.rows.clear();
+                                                dlg.checked_ids = None;
+                                                dlg.tick = false;
+                                                ui.close();
+                                            }
+                                        }
+                                    });
+                                ui.end_row();
+
+                                ui.label("Search:");
+                                let edit = ui.add(
+                                    egui::TextEdit::singleline(&mut dlg.query)
+                                        .hint_text("instance id, name or ApplicationName")
+                                        .desired_width(360.0),
+                                );
+                                if edit.changed() {
+                                    dlg.app_pick = None;
+                                }
+                                ui.end_row();
+                            });
+
+                        // ApplicationName groups among the account's matches
+                        // for what is typed: one click aims at the whole group.
+                        if dlg.app_pick.is_none() && !dlg.query.trim().is_empty() {
+                            for a in agent_rem_app_options(&targets) {
+                                let n = targets
+                                    .iter()
+                                    .filter(|t| t.application.trim().eq_ignore_ascii_case(&a.app))
+                                    .count();
+                                if ui
+                                    .small_button(format!("ApplicationName: {} ({n})", a.app))
+                                    .on_hover_text("Target every running instance with exactly this ApplicationName")
+                                    .clicked()
+                                {
+                                    dlg.app_pick = Some(a.app.clone());
+                                }
+                            }
+                        }
+                        if let Some(app) = dlg.app_pick.clone() {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(format!("ApplicationName: {app}")).strong());
+                                if ui.small_button("Clear").clicked() {
+                                    dlg.app_pick = None;
+                                }
+                            });
+                        }
+                    });
+
+                    ui.add_space(4.0);
+                    if targets.is_empty() {
+                        if all.is_empty() {
+                            note_label(ui, amber, "No inventory is loaded yet: open the Inventory tab so the accounts load.");
+                        } else if dlg.query.trim().is_empty() && dlg.app_pick.is_none() {
+                            ui.label("Type an instance id, name or ApplicationName.");
+                        } else {
+                            note_label(ui, amber, "No running instance matches.");
+                        }
+                    } else {
+                        ui.label(egui::RichText::new(format!("Targets ({})", targets.len())).strong());
+                        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                            egui::Grid::new("fix_uuid_targets").striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
+                                for t in &targets {
+                                    ui.monospace(&t.id);
+                                    ui.label(&t.name);
+                                    ui.weak(&t.application);
+                                    let state = dlg.rows.iter().find(|r| r.id == t.id).map(|r| &r.state);
+                                    match state {
+                                        None => {
+                                            ui.label("");
+                                        }
+                                        Some(FixUuidState::Pending) => {
+                                            ui.weak("waiting");
+                                        }
+                                        Some(FixUuidState::Running) => {
+                                            note_label(ui, amber, "running...");
+                                        }
+                                        Some(FixUuidState::Done(o)) => {
+                                            let c = if o.is_ok(apply_run) { green } else { amber };
+                                            note_label(ui, c, o.summary());
+                                        }
+                                        Some(FixUuidState::Failed(e)) => {
+                                            note_label(ui, red, format!("failed: {e}"));
+                                        }
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                        });
+                    }
+                    if !targets.is_empty() && !live {
+                        note_label(ui, red, "Live mode only: this profile is Sim.");
+                    }
+                    if let Some(warn) = &auth_warning {
+                        note_label(ui, red, warn);
+                    }
+                    if let Some(err) = &dlg.error {
+                        note_label(ui, red, err);
+                    }
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let ready = !targets.is_empty() && live && auth_warning.is_none() && !busy;
+                        if ui
+                            .add_enabled(ready, egui::Button::new("Check (dry run)"))
+                            .on_hover_text("Reports secondary disks whose XFS UUID or ESP ID duplicates the root disk's. Changes nothing.")
+                            .clicked()
+                        {
+                            do_check = true;
+                        }
+                        if busy {
+                            ui.spinner();
+                            ui.label(format!(
+                                "{} host(s) still running… (minimize to keep working; it cannot be closed until they finish)",
+                                dlg.pending
+                            ));
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.add_enabled_ui(check_done_ok && !busy, |ui| {
+                        ui.checkbox(
+                            &mut dlg.tick,
+                            format!(
+                                "I understand this rewrites XFS UUIDs / ESP volume IDs on the secondary disks of these {} instances",
+                                targets.len()
+                            ),
+                        );
+                    });
+                    if ui
+                        .add_enabled(armed, egui::Button::new("Apply"))
+                        .on_disabled_hover_text("Needs a Check of exactly these instances that found a duplicate, and the tick above.")
+                        .clicked()
+                    {
+                        do_apply = true;
+                    }
+                });
+
+            if minimize {
+                self.dock.minimize("fix_uuid");
+            }
+            // Closing mid-run would orphan the workers (nothing left to log or
+            // settle their results), so the X waits for the run; minimize works.
+            if !window_open && !busy {
+                self.fix_uuid_dialog = None;
+                return;
+            }
+            if busy {
+                ctx.request_repaint_after(Duration::from_millis(500));
+            }
+            if do_check {
+                self.start_fix_uuid_run(&mut dlg, &targets, false);
+            } else if do_apply {
+                self.start_fix_uuid_run(&mut dlg, &targets, true);
+            }
+            self.fix_uuid_dialog = Some(dlg);
+        }
+
         /// Open "Scripts -> Disk Utilization Check". Priming the accounts'
         /// inventories is what makes their instances findable by id or name.
         fn open_disk_script_dialog(&mut self) {
@@ -34890,6 +35526,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
 
                 // This profile's refresh is done
                 self.refreshing_profiles.remove(&event_profile);
+                self.refresh_started.remove(&event_profile);
 
                 let is_selected = self.selected_profile.as_deref() == Some(&event_profile);
 
@@ -45376,16 +46013,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             }
         }
 
-        fn render_connections_panel(&mut self, ui: &mut egui::Ui) {
-            let tabs_snapshot: Vec<(u64, String, String, bool)> = self
-                .connections
-                .tabs()
-                .iter()
-                .map(|t| (t.id, t.title.clone(), t.profile_id.clone(), t.running))
-                .collect();
-
-            let colors_enabled = self.config.account_colors_enabled;
-
+        /// The environment colour legend, shared by the Connections and
+        /// Details pages so one environment reads the same on both.
+        fn render_env_legend(&mut self, ui: &mut egui::Ui) {
             // Environment color legend — always show on connections page
             if self.config.account_colors_enabled && !self.account_color_map.is_empty() {
                 let mut seen_envs = std::collections::HashSet::new();
@@ -45478,6 +46108,19 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     ui.separator();
                 }
             }
+        }
+
+        fn render_connections_panel(&mut self, ui: &mut egui::Ui) {
+            let tabs_snapshot: Vec<(u64, String, String, bool)> = self
+                .connections
+                .tabs()
+                .iter()
+                .map(|t| (t.id, t.title.clone(), t.profile_id.clone(), t.running))
+                .collect();
+
+            let colors_enabled = self.config.account_colors_enabled;
+
+            self.render_env_legend(ui);
 
             if tabs_snapshot.is_empty() {
                 ui.label("No active connections. Select an instance and click Connect.");
@@ -45843,7 +46486,15 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         ui.visuals().panel_fill
                     };
 
-                    let remaining_width = (available.x - file_browser_width - 12.0).max(100.0);
+                    // Browser, gap, separator (6 wide), gap: 220 + 8 + 6 + 8 is
+                    // what the row really spends before this panel starts, so
+                    // the old flat 12 left it ~10px too wide. 4px of slack.
+                    let remaining_width = (available.x
+                        - file_browser_width
+                        - 2.0 * ui.spacing().item_spacing.x
+                        - 6.0
+                        - 4.0)
+                        .max(100.0);
                     let splitter_height = 6.0_f32;
 
                     // Right: vertical split (editor top + terminal bottom)
@@ -46124,7 +46775,24 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                                 egui::Layout::top_down(egui::Align::Min),
                                                 |ui| {
                                                     ui.set_min_width(available.x);
-                                                    let size = ui.available_size();
+                                                    // The grid must fit what is actually VISIBLE, not
+                                                    // what the layout offered: the row's fixed
+                                                    // `remaining_width` ignores item/separator
+                                                    // spacing, so the offered width can overhang the
+                                                    // panel's clip edge. A grid wider than the clip
+                                                    // is told to the remote shell, and right-aligned
+                                                    // output (dnf's progress columns) lands off
+                                                    // screen.
+                                                    let size = {
+                                                        let mut s = ui.available_size();
+                                                        let visible_w = ui.clip_rect().right()
+                                                            - ui.max_rect().left()
+                                                            - 2.0;
+                                                        if visible_w >= 1.0 {
+                                                            s.x = s.x.min(visible_w);
+                                                        }
+                                                        s
+                                                    };
                                                     let (rows, cols, _cell_w, _cell_h) =
                                                         terminal_grid_and_cell_size(
                                                             ui, &font_id, size,
@@ -48361,6 +49029,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         }
 
         fn render_details_panel(&mut self, ui: &mut egui::Ui) {
+            self.render_env_legend(ui);
             if self.detail_tabs.is_empty() {
                 ui.label("Nothing selected. Click a row, or right-click it and choose 'See Details'.");
                 return;
@@ -49139,6 +49808,17 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                             );
                         });
                     }
+                    if vis.duplicate_uuid {
+                        ui.horizontal(|ui| {
+                            ui.label("Fix Duplicate UUID");
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.checkbox(&mut self.oncall_filters.duplicate_uuid, "");
+                                },
+                            );
+                        });
+                    }
                     if vis.alert_test {
                         ui.horizontal(|ui| {
                             ui.label("Alert Test");
@@ -49659,6 +50339,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 self.render_vault_iam_dialog(ctx);
                 self.render_vault_health_dialog(ctx);
                 self.render_disk_script_dialog(ctx);
+                self.render_fix_uuid_dialog(ctx);
                 self.render_agent_rem_dialog(ctx);
                 self.poll_vault_health_run(ctx);
                 self.poll_agent_rem_node_run(ctx);
@@ -50337,6 +51018,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                             + usize::from(self.agent_remediation_enabled)
                             + usize::from(self.vault_iam_delete_enabled)
                             + usize::from(self.cassandra_cert_enabled)
+                            + usize::from(self.fix_uuid_enabled)
                             + self.default_scripts.len()
                             + self.config.personal_scripts.len();
                         let mut open_dialog: Option<UserScriptMode> = None;
@@ -50352,6 +51034,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         let mut open_agent_rem = false;
                         let mut open_ansible_deploy = false;
                         let mut open_cassandra = false;
+                        let mut open_fix_uuid = false;
                         let mut open_user_sync = false;
                         egui::ComboBox::from_id_salt("scripts_menu")
                             .selected_text(format!("Scripts ({script_count})"))
@@ -50509,6 +51192,21 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                         .clicked()
                                 {
                                     open_cassandra = true;
+                                    ui.close();
+                                }
+                                if self.fix_uuid_enabled
+                                    && ui
+                                        .selectable_label(false, "Fix Duplicate UUID")
+                                        .on_hover_text(
+                                            "Find secondary disks whose XFS UUID or ESP \
+                                             volume ID duplicates the root disk's, on every \
+                                             running instance of an ApplicationName (or one \
+                                             instance id). Check is a dry run; Apply \
+                                             regenerates the IDs on the secondary disk only.",
+                                        )
+                                        .clicked()
+                                {
+                                    open_fix_uuid = true;
                                     ui.close();
                                 }
 
@@ -50673,6 +51371,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         }
                         if open_disk_script {
                             self.open_disk_script_dialog();
+                        }
+                        if open_fix_uuid {
+                            self.open_fix_uuid_dialog();
                         }
                         if open_agent_rem {
                             self.open_agent_rem_dialog();
@@ -51241,10 +51942,10 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     } else {
                         ui.horizontal(|ui| {
                             if ui.button("Refresh").clicked() {
-                                self.refresh_context_and_inventory(true);
+                                self.user_refresh(false);
                             }
                             if ui.button("Refresh All").clicked() {
-                                self.refresh_all_authenticated(true);
+                                self.user_refresh(true);
                             }
                         });
                     }
@@ -72619,7 +73320,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
 
         #[test]
         fn ticking_reaper_down_narrows_the_log_to_that_script() {
-            let only_reaper = OnCallFilters { reaper_down: true, pingdom: false, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false, agent_remediation: false, node_exporter: false };
+            let only_reaper = OnCallFilters { reaper_down: true, pingdom: false, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false, agent_remediation: false, node_exporter: false, duplicate_uuid: false };
             assert!(only_reaper.any());
             assert!(only_reaper.includes(LogSource::ReaperDown));
             assert!(!only_reaper.includes(LogSource::App));
@@ -72630,7 +73331,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             // The popup shuts as soon as it is used, so without this the only
             // evidence that most of the log is being hidden is the log being
             // short — which reads as the app having stopped logging.
-            assert_eq!(OnCallFilters { reaper_down: true, pingdom: false, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false, agent_remediation: false, node_exporter: false }.label(), "Sources: Reaper Down");
+            assert_eq!(OnCallFilters { reaper_down: true, pingdom: false, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false, agent_remediation: false, node_exporter: false, duplicate_uuid: false }.label(), "Sources: Reaper Down");
         }
 
         #[test]
@@ -72651,7 +73352,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
 
             // And that tag is what the dropdown filters on — asserted through
             // the same predicate the panel uses, not a reimplementation of it.
-            let only_reaper = OnCallFilters { reaper_down: true, pingdom: false, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false, agent_remediation: false, node_exporter: false };
+            let only_reaper = OnCallFilters { reaper_down: true, pingdom: false, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false, agent_remediation: false, node_exporter: false, duplicate_uuid: false };
             let kept: Vec<&str> = app
                 .logs
                 .iter()
@@ -72666,7 +73367,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             // The two filters are independent and both on screen. A DEBUG
             // reaper line with DEBUG unticked stays hidden, the same as any
             // other DEBUG line.
-            let only_reaper = OnCallFilters { reaper_down: true, pingdom: false, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false, agent_remediation: false, node_exporter: false };
+            let only_reaper = OnCallFilters { reaper_down: true, pingdom: false, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false, agent_remediation: false, node_exporter: false, duplicate_uuid: false };
             let mut levels = LogFilters::default();
             levels.set_verbosity_low();
             assert!(!levels.includes(LogLevel::Debug));
@@ -75946,7 +76647,7 @@ drwxr-xr-x 5 user user 4096 Jan 10 12:00 ..
 
         #[test]
         fn the_on_call_filter_can_narrow_the_log_to_pingdom() {
-            let only_pingdom = OnCallFilters { reaper_down: false, pingdom: true, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false, agent_remediation: false, node_exporter: false };
+            let only_pingdom = OnCallFilters { reaper_down: false, pingdom: true, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false, agent_remediation: false, node_exporter: false, duplicate_uuid: false };
             assert!(only_pingdom.includes(LogSource::Pingdom));
             assert!(!only_pingdom.includes(LogSource::ReaperDown));
             assert!(!only_pingdom.includes(LogSource::App));
@@ -75956,7 +76657,7 @@ drwxr-xr-x 5 user user 4096 Jan 10 12:00 ..
         #[test]
         fn nothing_ticked_still_shows_the_pingdom_lines() {
             // A dropdown nobody opens must not remove anything from view.
-            let none = OnCallFilters { reaper_down: false, pingdom: false, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false, agent_remediation: false, node_exporter: false };
+            let none = OnCallFilters { reaper_down: false, pingdom: false, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false, agent_remediation: false, node_exporter: false, duplicate_uuid: false };
             assert!(none.includes(LogSource::Pingdom));
             assert!(none.includes(LogSource::ReaperDown));
             assert!(none.includes(LogSource::App));
@@ -75965,7 +76666,7 @@ drwxr-xr-x 5 user user 4096 Jan 10 12:00 ..
 
         #[test]
         fn both_ticked_shows_both_and_says_so() {
-            let both = OnCallFilters { reaper_down: true, pingdom: true, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false, agent_remediation: false, node_exporter: false };
+            let both = OnCallFilters { reaper_down: true, pingdom: true, alert_test: false, unhealthy_host: false, instance_age: false, grafana: false, jira: false, alerts: false, cassandra: false, custom_alerts: false, disk_grow: false, agent_remediation: false, node_exporter: false, duplicate_uuid: false };
             assert!(both.includes(LogSource::Pingdom));
             assert!(both.includes(LogSource::ReaperDown));
             assert!(!both.includes(LogSource::App));
@@ -80187,6 +80888,130 @@ drwxr-xr-x 5 user user 4096 Jan 10 12:00 ..
         /// Disk Utilization Check is docked. It drains its worker channel in
         /// the render method, so the "minimized?" return must come AFTER that
         /// drain or a hidden dialog never learns its result.
+        fn fix_uuid_cand(profile: &str, id: &str, name: &str, app: &str) -> DiskScriptCandidate {
+            DiskScriptCandidate {
+                profile_id: profile.to_string(),
+                env: Some("dev1".to_string()),
+                env_label: "DEV1".to_string(),
+                id: id.to_string(),
+                name: name.to_string(),
+                dns: String::new(),
+                application: app.to_string(),
+            }
+        }
+
+        #[test]
+        fn an_empty_fix_uuid_search_targets_nothing() {
+            let all = vec![fix_uuid_cand("a", "i-1", "x", "cassandra")];
+            assert!(fix_uuid_matches(&all, "a", "", None).is_empty());
+            assert!(fix_uuid_matches(&all, "a", "   ", None).is_empty());
+        }
+
+        #[test]
+        fn the_fix_uuid_search_is_scoped_to_the_selected_account() {
+            let all = vec![
+                fix_uuid_cand("a", "i-1", "x", "cassandra"),
+                fix_uuid_cand("b", "i-1", "x", "cassandra"),
+            ];
+            let m = fix_uuid_matches(&all, "a", "i-1", None);
+            assert_eq!(m.len(), 1);
+            assert_eq!(m[0].profile_id, "a");
+        }
+
+        #[test]
+        fn a_fix_uuid_application_pick_targets_the_whole_group_exactly() {
+            let all = vec![
+                fix_uuid_cand("a", "i-1", "c1", "cassandra"),
+                fix_uuid_cand("a", "i-2", "c2", "Cassandra"),
+                fix_uuid_cand("a", "i-3", "r1", "cassandra-reaper"),
+            ];
+            let m = fix_uuid_matches(&all, "a", "", Some("cassandra"));
+            assert_eq!(m.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["i-1", "i-2"]);
+            // Typed text is a substring search, so it also reaches the reaper.
+            assert_eq!(fix_uuid_matches(&all, "a", "cassandra", None).len(), 3);
+        }
+
+        #[test]
+        fn an_exact_fix_uuid_id_beats_substring_matches() {
+            let all = vec![
+                fix_uuid_cand("a", "i-0abc", "n", ""),
+                fix_uuid_cand("a", "i-0abcd", "n", ""),
+            ];
+            assert_eq!(fix_uuid_matches(&all, "a", "i-0abc", None).len(), 1);
+            assert_eq!(fix_uuid_matches(&all, "a", "i-0ab", None).len(), 2);
+        }
+
+        #[test]
+        fn fix_uuid_apply_is_armed_only_by_a_check_of_the_same_targets() {
+            let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            let checked = Some(ids(&["i-2", "i-1"]));
+            assert!(fix_uuid_apply_armed(&checked, &ids(&["i-1", "i-2"]), true, true, false));
+            assert!(!fix_uuid_apply_armed(&checked, &ids(&["i-1", "i-3"]), true, true, false), "different set");
+            assert!(!fix_uuid_apply_armed(&checked, &ids(&["i-1"]), true, true, false), "subset");
+            assert!(!fix_uuid_apply_armed(&None, &ids(&["i-1"]), true, true, false), "no check");
+            assert!(!fix_uuid_apply_armed(&checked, &ids(&["i-1", "i-2"]), false, true, false), "check not ok");
+            assert!(!fix_uuid_apply_armed(&checked, &ids(&["i-1", "i-2"]), true, false, false), "no tick");
+            assert!(!fix_uuid_apply_armed(&checked, &ids(&["i-1", "i-2"]), true, true, true), "busy");
+            assert!(!fix_uuid_apply_armed(&Some(vec![]), &[], true, true, false), "no targets");
+        }
+
+        #[test]
+        fn a_fix_uuid_check_is_ok_only_when_every_host_answered_and_one_has_a_duplicate() {
+            use ec2_manager::fix_uuid::HostOutcome;
+            let row = |state| FixUuidHostRow { id: "i".into(), state };
+            let found = FixUuidState::Done(HostOutcome::Found { found: 1, changed: 0, failed: 0 });
+            let clean = FixUuidState::Done(HostOutcome::Clean);
+            assert!(fix_uuid_check_ok(&[row(found.clone()), row(clean.clone())]));
+            assert!(!fix_uuid_check_ok(&[row(clean.clone())]), "nothing to fix");
+            assert!(!fix_uuid_check_ok(&[row(found.clone()), row(FixUuidState::Failed("x".into()))]));
+            assert!(!fix_uuid_check_ok(&[row(found.clone()), row(FixUuidState::Running)]));
+            assert!(
+                !fix_uuid_check_ok(&[row(found), row(FixUuidState::Done(HostOutcome::Failed("cut off".into())))]),
+                "a host whose script did not report is not an answered host"
+            );
+            assert!(!fix_uuid_check_ok(&[]));
+        }
+
+        #[test]
+        fn the_fix_uuid_entry_dialog_and_worker_stay_behind_the_gate() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let at = src.find("selectable_label(false, \"Fix Duplicate UUID\")").expect("the menu entry");
+            assert!(src[..at].rfind("self.fix_uuid_enabled").is_some_and(|g| at - g < 120));
+            for sig in ["fn open_fix_uuid_dialog(", "fn start_fix_uuid_run(", "fn render_fix_uuid_dialog("] {
+                assert!(method_body(src, sig).contains("self.fix_uuid_enabled"), "{sig}");
+            }
+        }
+
+        #[test]
+        fn the_fix_uuid_dialog_is_docked_and_drains_before_it_can_hide() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let body = method_body(src, "fn render_fix_uuid_dialog(");
+            let drain = body.find("while let Ok(e) = rx.try_recv()").expect("drain");
+            let begin = body.find("self.dock.begin(\"fix_uuid\"").expect("begin");
+            assert!(drain < begin, "drain events before deciding to hide");
+            let ret = body[begin..].find("return;").expect("early return");
+            assert!(body[begin..begin + ret].contains("self.fix_uuid_dialog = Some(dlg)"));
+            assert!(body.contains(".id(egui::Id::new(\"fix_uuid\"))"));
+            assert!(body.contains("minimize_row(ui)"));
+            assert!(body.contains("self.dock.minimize(\"fix_uuid\")"));
+            assert!(method_body(src, "fn finish_fix_uuid_run(").contains("DockStatus::Good"));
+            assert!(method_body(src, "fn finish_fix_uuid_run(").contains("DockStatus::Bad"));
+            assert!(method_body(src, "fn start_fix_uuid_run(").contains("self.dock.set_running(\"fix_uuid\")"));
+        }
+
+        #[test]
+        fn fix_uuid_apply_is_only_sent_from_the_armed_path_and_never_retried() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            assert_eq!(src.matches("fix_uuid::command(").count(), 1);
+            let start = method_body(src, "fn start_fix_uuid_run(");
+            assert!(start.contains("fix_uuid::command(apply)"));
+            assert!(start.find("fix_uuid_apply_armed(").expect("armed check") < start.find("fix_uuid::command(apply)").unwrap());
+            assert_eq!(start.matches("exec_remote_command(").count(), 1, "one call, never retried");
+        }
+
         #[test]
         fn the_disk_dialog_is_docked_and_drains_before_it_can_hide() {
             let whole = include_str!("ec2_manager_gui.rs");
@@ -80507,6 +81332,7 @@ drwxr-xr-x 5 user user 4096 Jan 10 12:00 ..
                 ("fn open_vault_iam_dialog(", "vault_iam"),
                 ("fn open_vault_health_dialog(", "vault_health"),
                 ("fn open_disk_script_dialog(", "disk_util"),
+                ("fn open_fix_uuid_dialog(", "fix_uuid"),
                 ("fn open_agent_rem_dialog(", "agent_rem:fix"),
                 ("fn open_ansible_deploy_dialog(", "agent_rem:ansible"),
                 ("fn open_cassandra_dialog(", "cassandra_cert"),
