@@ -514,22 +514,24 @@ impl InstancePowerFeature {
 ///
 /// Gates **Scripts -> Fix Duplicate UUID**, which can rewrite XFS UUIDs and
 /// vfat volume IDs on the secondary disks of the instances it is aimed at.
-/// Both keys are required and `"*"` is **not** honoured, so a stray wildcard
-/// cannot arm it for a site. Ships closed.
+/// Both keys are required (`enabled` and a matching `allowed_users` entry).
+/// `"*"` **is** honoured, at the maintainer's request (2026-12-04): everyone
+/// with the build may run it. The Check-then-Apply gate still applies. Ships
+/// closed.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct DuplicateUuidFeature {
     /// Master switch. Shipped false.
     pub enabled: bool,
-    /// OS usernames named for the feature. `"*"` does not match. Shipped empty.
+    /// OS usernames for the feature; `"*"` means everyone. Shipped empty.
     pub allowed_users: Vec<String>,
 }
 
 impl DuplicateUuidFeature {
-    /// True when `user` is named on the list, whether or not the feature is
-    /// enabled. Decides who reads its log lines; see [`names_user`].
+    /// True when `user` is on the list (or it holds `"*"`), whether or not the
+    /// feature is enabled. Decides who reads its log lines; see [`user_in_list`].
     pub fn is_listed_user(&self, user: &str) -> bool {
-        names_user(&self.allowed_users, user)
+        user_in_list(&self.allowed_users, user)
     }
 }
 
@@ -2615,11 +2617,12 @@ mod tests {
     // ---- duplicate_uuid ---------------------------------------------
 
     #[test]
-    fn the_shipped_file_hands_duplicate_uuid_to_nobody() {
+    fn the_shipped_file_hands_duplicate_uuid_to_everyone() {
+        // Opened for all users at the maintainer's request (2026-12-04).
         let f = load();
-        assert!(!f.duplicate_uuid_enabled_for("any.user"));
-        assert!(!f.duplicate_uuid.enabled, "ships switched off");
-        assert!(f.duplicate_uuid.allowed_users.is_empty(), "ships with nobody named");
+        assert!(f.duplicate_uuid.enabled, "ships switched on");
+        assert!(f.duplicate_uuid_enabled_for("any.user"));
+        assert!(!f.duplicate_uuid_enabled_for(""), "an unknown user is still refused");
     }
 
     #[test]
@@ -2643,8 +2646,13 @@ mod tests {
         let star: Features =
             serde_json::from_str(r#"{"duplicate_uuid":{"enabled":true,"allowed_users":["*"]}}"#)
                 .unwrap();
-        assert!(!star.duplicate_uuid_enabled_for("bconrad"), "wildcard not honoured");
-        assert!(!star.duplicate_uuid_is_listed_user("bconrad"));
+        assert!(star.duplicate_uuid_enabled_for("bconrad"), "wildcard honoured");
+        assert!(star.duplicate_uuid_is_listed_user("bconrad"));
+        assert!(!star.duplicate_uuid_enabled_for(""), "an unknown user is still refused");
+        let star_off: Features =
+            serde_json::from_str(r#"{"duplicate_uuid":{"enabled":false,"allowed_users":["*"]}}"#)
+                .unwrap();
+        assert!(!star_off.duplicate_uuid_enabled_for("bconrad"), "enabled is still required");
     }
 
     #[test]
