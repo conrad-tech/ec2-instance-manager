@@ -2769,6 +2769,41 @@ mod gui {
         }
     }
 
+    /// The `--limit` for one playbook. Node exporter takes its group from
+    /// `-e host=`, so a whole group stays a group (or the running members when
+    /// stopped hosts were left out). Filebeat has no `host` variable: its
+    /// `hosts:` is a fixed list of application groups, and a limit that names
+    /// a group outside that list intersects to nothing ("no hosts matched").
+    /// So for it every whole group is replaced by its running members' DNS
+    /// names, which match whichever listed group holds them.
+    fn limit_for_playbook(
+        playbook: &str,
+        t: &NodeTargets,
+        members: &[GroupMember],
+    ) -> Vec<String> {
+        if ec2_manager::ansible_deploy::takes_host_var(playbook) || t.whole.is_empty() {
+            return t.limit.clone();
+        }
+        let is_group = |l: &str| t.whole.iter().any(|w| w.trim().eq_ignore_ascii_case(l.trim()));
+        let mut out: Vec<String> = t.limit.iter().filter(|l| !is_group(l)).cloned().collect();
+        let mut live: Vec<&GroupMember> = members
+            .iter()
+            .filter(|m| {
+                m.state.trim().eq_ignore_ascii_case("running")
+                    && t.whole.iter().any(|w| m.app.trim().eq_ignore_ascii_case(w.trim()))
+            })
+            .collect();
+        live.sort_by(|a, b| a.id.cmp(&b.id));
+        for m in live {
+            if let Some(d) = m.dns.as_deref().map(|d| d.trim().trim_end_matches('.')).filter(|d| !d.is_empty()) {
+                if !out.iter().any(|o| o == d) {
+                    out.push(d.to_string());
+                }
+            }
+        }
+        out
+    }
+
     /// What one environment's Ansible section works out each frame.
     struct AgentRemNodeView {
         /// Group members left out because they are not running.
@@ -10358,9 +10393,29 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             .interactable(true)
             .show(&ctx, |ui| {
                 let (r, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+                let hovered = resp.hovered();
                 let v = ui.style().interact(&resp);
-                let line = r.shrink(2.0).expand(v.expansion);
-                ui.painter().line_segment([line.left_center(), line.right_center()], v.fg_stroke);
+                // Hover has to be unmistakable: a filled square behind the
+                // minus, a heavier stroke, and the hand cursor. A colour
+                // change on a thin line alone is easy to miss.
+                if hovered {
+                    let fill = if resp.is_pointer_button_down_on() {
+                        egui::Color32::from_rgb(40, 110, 200)
+                    } else {
+                        egui::Color32::from_rgb(60, 140, 235)
+                    };
+                    ui.painter().rect_filled(r.expand(3.0), 4.0, fill);
+                }
+                let line = r.shrink(2.0);
+                let stroke = if hovered {
+                    egui::Stroke::new(2.5, egui::Color32::WHITE)
+                } else {
+                    v.fg_stroke
+                };
+                ui.painter().line_segment([line.left_center(), line.right_center()], stroke);
+                if hovered {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
                 resp.on_hover_text("Minimize").clicked()
             })
             .inner
@@ -26501,20 +26556,26 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                 .hint_text("days")
                                 .desired_width(44.0),
                         );
-                        let days = parse_alert_days(&days_text);
-                        let go = ui
-                            .add_enabled(days.is_some(), egui::Button::new("days"))
+                        ui.label("days")
                             .on_hover_text(format!(
-                                "Look back this many days (1 to {ALERT_MAX_DAYS}) for closed \
-                                 alerts. Far back means more pages from the API, so it is slower."
+                                "Type a number of days (1 to {ALERT_MAX_DAYS}) and press Enter, \
+                                 or click Refresh, to look back that far for closed alerts. \
+                                 Far back means more pages from the API, so it is slower."
                             ));
                         let enter = days_resp.lost_focus()
                             && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        if let Some(d) = days {
-                            if (go.clicked() || enter) && window_min != d * 1440 {
+                        if enter {
+                            if let Some(d) = parse_alert_days(&days_text) {
                                 window_min = d * 1440;
                                 refresh_now = true;
                             }
+                        }
+                        if !days_text.trim().is_empty() && parse_alert_days(&days_text).is_none() {
+                            note_label(
+                                ui,
+                                egui::Color32::from_rgb(220, 80, 80),
+                                &format!("1-{ALERT_MAX_DAYS}"),
+                            );
                         }
                     });
                     // Everything below works on what is shown.
@@ -26555,6 +26616,11 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                             .clicked()
                         {
                             refresh_now = true;
+                            // A days value typed but not yet applied is
+                            // applied by Refresh, as Enter would.
+                            if let Some(d) = parse_alert_days(&days_text) {
+                                window_min = d * 1440;
+                            }
                         }
                         ui.checkbox(&mut auto_refresh, "Auto");
                         if loading {
@@ -30975,8 +31041,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     };
                     let mut targets = targets;
                     let mut skipped: Vec<SkippedHost> = Vec::new();
+                    let mut members: Vec<GroupMember> = Vec::new();
                     if let Ok(t) = targets.as_mut() {
-                        let members: Vec<GroupMember> = self
+                        members = self
                             .profile_inventory_cache
                             .get(&form.env_profile_id)
                             .map(|(inv, _)| {
@@ -31031,6 +31098,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                 playbooks
                                     .into_iter()
                                     .map(|playbook| {
+                                        let limit = limit_for_playbook(&playbook, t, &members);
                                         let req = ec2_manager::ansible_deploy::DeployRequest {
                                             playbook,
                                             login_user: form.login_user.trim().to_string(),
@@ -31040,7 +31108,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                             key_path: form.key_path.trim().to_string(),
                                             vault_password: form.vault_password.clone(),
                                             groups: t.groups.clone(),
-                                            limit: t.limit.clone(),
+                                            limit,
                                             check: dlg.dry_run,
                                         };
                                         req.validate().map(|_| req)
@@ -86594,6 +86662,21 @@ fed_expire = 4000000000
             assert_eq!(skipped[0].id, "b");
             assert_eq!(t.limit, vec!["ip-a.ec2.internal", "ip-c.ec2.internal"]);
             assert!(!t.limit.iter().any(|l| l.contains("ip-b")), "a stopped host is never in the limit");
+        }
+
+        #[test]
+        fn filebeat_is_limited_by_host_name_never_by_a_group_its_playbook_does_not_list() {
+            let t = whole_group("cassandra_001_new");
+            let members = [
+                member("a", "running", "cassandra_001_new"),
+                member("b", "running", "cassandra_001_new"),
+                member("k", "running", "kafka"),
+            ];
+            let fb = limit_for_playbook(ec2_manager::ansible_deploy::FILEBEAT_PLAYBOOK, &t, &members);
+            assert_eq!(fb, vec!["ip-a.ec2.internal", "ip-b.ec2.internal"]);
+            // Node exporter keeps its group: no limit at all.
+            let ne = limit_for_playbook(ec2_manager::ansible_deploy::NODE_EXPORTER_PLAYBOOK, &t, &members);
+            assert!(ne.is_empty());
         }
 
         #[test]

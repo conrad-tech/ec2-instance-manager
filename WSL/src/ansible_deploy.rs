@@ -507,6 +507,13 @@ pub fn deploy_verdict(text: &str, nonce: &str) -> DeployVerdict {
         };
         return DeployVerdict::Failed(format!("ansible-playbook exited {rc} ({detail})"));
     }
+    if rows.is_empty() && mine.to_ascii_lowercase().contains("no hosts matched") {
+        return DeployVerdict::Failed(
+            "no hosts matched: the playbook's own host list and --limit share no host, so \
+             nothing ran"
+                .to_string(),
+        );
+    }
     if rows.is_empty() {
         return DeployVerdict::Unconfirmed(
             "ansible-playbook exited 0 but printed no PLAY RECAP".to_string(),
@@ -524,6 +531,15 @@ pub fn deploy_verdict(text: &str, nonce: &str) -> DeployVerdict {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_where_no_hosts_matched_is_a_failure_that_says_so() {
+        let text = "__ANSIBLE_DEPLOY_START_n1\nPLAY [x] ***\nskipping: no hosts matched\n\nPLAY RECAP ***\n\n__ANSIBLE_DEPLOY_DONE_n1_RC=0\n";
+        match deploy_verdict(text, "n1") {
+            DeployVerdict::Failed(why) => assert!(why.contains("no hosts matched"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+    }
 
     fn req() -> DeployRequest {
         DeployRequest {
