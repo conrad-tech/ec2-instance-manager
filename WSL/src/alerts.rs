@@ -395,6 +395,18 @@ fn fetch_open(auth: &AlertsAuth, base: &str) -> Result<Vec<Alert>> {
     Ok(out)
 }
 
+/// How many pages `fetch_recent` may walk. A day or less keeps the usual cap:
+/// the refresh runs every 10 seconds. A longer lookback is a deliberate search
+/// of old alerts, so it may go much deeper (the walk still stops at the first
+/// page past the cutoff).
+pub fn max_pages_for(window_min: i64) -> u32 {
+    if window_min > 1440 {
+        MAX_PAGES * 10
+    } else {
+        MAX_PAGES
+    }
+}
+
 pub fn fetch_recent(auth: &AlertsAuth, window_min: i64) -> Result<Vec<Alert>> {
     if !auth.is_complete() {
         return Err(AppError::InvalidArgument(
@@ -410,7 +422,7 @@ pub fn fetch_recent(auth: &AlertsAuth, window_min: i64) -> Result<Vec<Alert>> {
 
     let mut out: Vec<Alert> = Vec::new();
     let mut offset: u32 = 0;
-    for _ in 0..MAX_PAGES {
+    for _ in 0..max_pages_for(window_min) {
         let body = curl_get(auth, &base, offset)?;
         let (alerts, next) = parse_alerts_page(&body)?;
         if alerts.is_empty() {

@@ -2338,6 +2338,44 @@ mod gui {
         }
     }
 
+    /// A report row's key for one environment's run: the playbook's own key,
+    /// plus `@<env>` when the run covers several environments.
+    fn agent_rem_row_key(base: &str, env_tag: &str) -> String {
+        if env_tag.is_empty() {
+            base.to_string()
+        } else {
+            format!("{base}@{}", env_tag.to_ascii_uppercase())
+        }
+    }
+
+    /// The report rows (key, label) a plan fills in, one per playbook.
+    fn agent_rem_plan_rows(plan: &AgentRemNodePlan) -> Vec<(String, String)> {
+        plan.requests
+            .iter()
+            .map(|r| {
+                let (key, name) = agent_rem_playbook_row(&r.playbook);
+                let env = if plan.env_tag.is_empty() {
+                    String::new()
+                } else {
+                    format!("[{}] ", plan.env_tag.to_ascii_uppercase())
+                };
+                (
+                    agent_rem_row_key(key, &plan.env_tag),
+                    format!("{env}{name} on {} via {}", plan.targets_desc, plan.bastion_label),
+                )
+            })
+            .collect()
+    }
+
+    /// Replace the row with this key, or add it: a queued environment's row
+    /// exists from the moment the run starts and is updated in place.
+    fn agent_rem_upsert_result(results: &mut Vec<AgentRemResult>, row: AgentRemResult) {
+        match results.iter_mut().find(|r| r.instance_id == row.instance_id) {
+            Some(r) => *r = row,
+            None => results.push(row),
+        }
+    }
+
     /// How often the bastion terminal is read for the result of a deploy.
     const AGENT_REM_NODE_POLL: Duration = Duration::from_secs(2);
 
@@ -2406,6 +2444,63 @@ mod gui {
         fn any(&self) -> bool {
             self.enabled || self.filebeat
         }
+
+        /// Is this form for that account and environment?
+        fn is_for(&self, profile: &str, env: &str) -> bool {
+            !self.env_profile_id.is_empty()
+                && self.env_profile_id == profile
+                && self.env_name.trim().eq_ignore_ascii_case(env.trim())
+        }
+    }
+
+    /// Keep exactly one Ansible form per environment the hosts are in, in the
+    /// order the hosts first name them. `node` is the first environment's form
+    /// and carries the ticks; `extras` are the rest.
+    ///
+    /// A form follows its environment: a second host in an environment that
+    /// already has one reuses it (nothing typed is lost), a host in a new
+    /// environment gets a fresh one, and an environment no host is in any more
+    /// loses its form, typed vault password and all. The only form ever
+    /// adopted by a different environment is the untouched first one, which
+    /// has no environment until a host is chosen.
+    fn agent_rem_sync_forms(
+        node: &mut AgentRemNodeForm,
+        extras: &mut Vec<AgentRemNodeForm>,
+        envs: &[(String, String)],
+    ) {
+        let (enabled, filebeat) = (node.enabled, node.filebeat);
+        if envs.is_empty() {
+            extras.clear();
+            node.env_profile_id.clear();
+            node.env_name.clear();
+            return;
+        }
+        let mut pool: Vec<AgentRemNodeForm> = Vec::with_capacity(1 + extras.len());
+        pool.push(std::mem::replace(node, AgentRemNodeForm::new()));
+        pool.append(extras);
+        let mut out: Vec<AgentRemNodeForm> = Vec::with_capacity(envs.len());
+        for (profile, env) in envs {
+            let form = match pool.iter().position(|f| f.is_for(profile, env)) {
+                Some(i) => pool.remove(i),
+                None => {
+                    let mut f = match pool.iter().position(|f| f.env_profile_id.is_empty()) {
+                        Some(i) => pool.remove(i),
+                        None => AgentRemNodeForm::new(),
+                    };
+                    f.env_profile_id = profile.clone();
+                    f.env_name = env.clone();
+                    f
+                }
+            };
+            out.push(form);
+        }
+        for f in &mut out {
+            f.enabled = enabled;
+            f.filebeat = filebeat;
+        }
+        let mut it = out.into_iter();
+        *node = it.next().expect("envs is not empty");
+        extras.extend(it);
     }
 
     /// What a node-exporter deploy is aimed at, resolved from the box.
@@ -2573,13 +2668,130 @@ mod gui {
     /// One playbook run within an [`AgentRemNodeRun`].
     struct AgentRemNodeJob {
         /// The report row it fills in.
-        key: &'static str,
+        key: String,
         name: String,
         nonce: String,
         done: bool,
         /// Its START marker has been seen at least once. Remembered, because
         /// the terminal keeps 2,500 lines and a long run's marker scrolls out.
         started: bool,
+    }
+
+    /// One instance of an application group, as the loaded inventory has it.
+    #[derive(Clone, Debug)]
+    struct GroupMember {
+        id: String,
+        name: String,
+        dns: Option<String>,
+        state: String,
+        app: String,
+    }
+
+    /// A group member the deploy will not touch because it is not running.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct SkippedHost {
+        id: String,
+        name: String,
+        state: String,
+        app: String,
+    }
+
+    impl SkippedHost {
+        /// `cassandra-102 (i-0abc, stopped)`.
+        fn describe(&self) -> String {
+            let name = if self.name.trim().is_empty() { "(no name)" } else { self.name.trim() };
+            format!("{name} ({}, {})", self.id, self.state)
+        }
+    }
+
+    /// Never aim a playbook at an instance that is not running.
+    ///
+    /// A whole group (`-e host=<app>` with no limit) is every host the dynamic
+    /// inventory lists, and that includes stopped instances: ansible tries each
+    /// and reports it `unreachable`, failing the run for hosts that are down on
+    /// purpose. When any member of a whole group is not running, that group is
+    /// replaced in the limit by its running members' DNS names (a limit is a
+    /// union, so the other groups and named hosts are kept), and the ones left
+    /// out are returned so the report can name them: someone reading an alert
+    /// for one of them needs to know it was down, not silently missing. A group
+    /// whose members are all running is left exactly as it was.
+    fn exclude_stopped_hosts(
+        t: &mut NodeTargets,
+        members: &[GroupMember],
+    ) -> std::result::Result<Vec<SkippedHost>, String> {
+        let in_group = |m: &GroupMember, w: &str| m.app.trim().eq_ignore_ascii_case(w.trim());
+        let running = |m: &GroupMember| m.state.trim().eq_ignore_ascii_case("running");
+        let mut skipped: Vec<SkippedHost> = members
+            .iter()
+            .filter(|m| !running(m) && t.whole.iter().any(|w| in_group(m, w)))
+            .map(|m| SkippedHost {
+                id: m.id.clone(),
+                name: m.name.clone(),
+                state: m.state.clone(),
+                app: m.app.clone(),
+            })
+            .collect();
+        if skipped.is_empty() {
+            return Ok(skipped);
+        }
+        skipped.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+        let whole = t.whole.clone();
+        let mut problems: Vec<String> = Vec::new();
+        for w in &whole {
+            t.limit.retain(|l| !l.trim().eq_ignore_ascii_case(w.trim()));
+            let mut live: Vec<&GroupMember> =
+                members.iter().filter(|m| in_group(m, w) && running(m)).collect();
+            let has_stopped = skipped.iter().any(|s| s.app.trim().eq_ignore_ascii_case(w.trim()));
+            if !has_stopped {
+                // Untouched group: still wanted whole, so keep it in the union.
+                if !t.limit.contains(w) {
+                    t.limit.push(w.clone());
+                }
+                continue;
+            }
+            if live.is_empty() {
+                problems.push(format!("every host in {w} is stopped: nothing to deploy to"));
+                continue;
+            }
+            live.sort_by(|a, b| a.id.cmp(&b.id));
+            for m in live {
+                match m.dns.as_deref().map(|d| d.trim().trim_end_matches('.')).filter(|d| !d.is_empty()) {
+                    Some(d) if !t.limit.iter().any(|l| l == d) => t.limit.push(d.to_string()),
+                    Some(_) => {}
+                    None => problems.push(format!("{}: no private DNS name", m.id)),
+                }
+            }
+        }
+        if problems.is_empty() {
+            Ok(skipped)
+        } else {
+            Err(problems.join("; "))
+        }
+    }
+
+    /// What one environment's Ansible section works out each frame.
+    struct AgentRemNodeView {
+        /// Group members left out because they are not running.
+        skipped: Vec<SkippedHost>,
+        /// The environment's name, upper-cased (empty for an untagged account).
+        heading: String,
+        bastions: Vec<(String, String)>,
+        bastion_name: String,
+        /// The chosen instances in this environment.
+        ids: Vec<String>,
+        targets: std::result::Result<NodeTargets, String>,
+        targets_desc: String,
+        request: std::result::Result<Vec<ec2_manager::ansible_deploy::DeployRequest>, String>,
+        problem: Option<String>,
+    }
+
+    /// Put the Ansible forms back in the dialog: the first is `node`.
+    fn agent_rem_restore_forms(dlg: &mut AgentRemDialog, forms: Vec<AgentRemNodeForm>) {
+        let mut it = forms.into_iter();
+        if let Some(first) = it.next() {
+            dlg.node = first;
+        }
+        dlg.extra_nodes = it.collect();
     }
 
     /// What Run hands to the node-exporter starter: the validated request and
@@ -2594,6 +2806,15 @@ mod gui {
         bastion_label: String,
         /// `3 host(s) in cassandra`, for the log and the report.
         targets_desc: String,
+        /// Hosts of the group that were not running and so were not touched,
+        /// as `name (id, state)`: named in the report.
+        skipped: Vec<String>,
+        /// Set only when the run covers several environments: the
+        /// environment's name, which keeps each environment's report rows
+        /// apart (`ansible:node_exporter@DEV1`) and names it in their label.
+        /// Empty for the ordinary single-environment run, whose rows are
+        /// unchanged.
+        env_tag: String,
         /// Every instance the run will touch, as far as the loaded inventory
         /// says: claimed as `instance:<id>` before it starts.
         claim_ids: Vec<String>,
@@ -2898,6 +3119,10 @@ mod gui {
         /// choice, not a default.
         agents: ec2_manager::agent_remediation::AgentSet,
         node: AgentRemNodeForm,
+        /// The Ansible forms of every further environment the hosts are in,
+        /// one each (see `agent_rem_sync_forms`). Rebuilt from the hosts every
+        /// frame: removing an environment's last host removes its form.
+        extra_nodes: Vec<AgentRemNodeForm>,
         /// Agents: run the host script with `--dry-run`. Node exporter: run
         /// the playbook with `--check --diff`. Either way nothing changes.
         dry_run: bool,
@@ -2926,6 +3151,7 @@ mod gui {
                 hosts: vec![AgentRemHost::default()],
                 agents: ec2_manager::agent_remediation::AgentSet::default(),
                 node: AgentRemNodeForm::new(),
+                extra_nodes: Vec::new(),
                 dry_run: false,
                 confirm: false,
                 was_busy: false,
@@ -4460,6 +4686,55 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         /// fetch failure and a partial acknowledge are never confused for
         /// one another.
         ack_summary: Option<String>,
+        /// The filter box: only alerts containing this text are shown.
+        filter: String,
+        /// The "days back" box, as typed.
+        days_text: String,
+    }
+
+    /// The most days back the Alerts window will look.
+    const ALERT_MAX_DAYS: i64 = 365;
+
+    /// A whole number of days from the days box, 1..=`ALERT_MAX_DAYS`.
+    fn parse_alert_days(text: &str) -> Option<i64> {
+        let n: i64 = text.trim().parse().ok()?;
+        (1..=ALERT_MAX_DAYS).contains(&n).then_some(n)
+    }
+
+    /// The lookback as the combo shows it: a preset's name, or `Last N days`.
+    fn alert_window_label(window_min: i64) -> String {
+        match ALERT_WINDOWS.iter().find(|(m, _)| *m == window_min) {
+            Some((_, l)) => (*l).to_string(),
+            None if window_min % 1440 == 0 => format!("Last {} days", window_min / 1440),
+            None => format!("Last {window_min} min"),
+        }
+    }
+
+    /// Does an alert contain every word of the filter, in any visible field?
+    /// Case-insensitive; a blank filter matches everything. The
+    /// `{{extraProperties}}` template key is skipped, as everywhere else.
+    fn alert_matches_filter(a: &alerts::Alert, filter: &str) -> bool {
+        let words: Vec<String> = filter.split_whitespace().map(|w| w.to_lowercase()).collect();
+        if words.is_empty() {
+            return true;
+        }
+        let mut hay = format!(
+            "{} {} {} {} {} {} {} {} {} {}",
+            a.id, a.tiny_id, a.created_at, a.priority, a.status, a.message, a.account,
+            a.environment, a.app, a.owner
+        );
+        for t in &a.tags {
+            hay.push(' ');
+            hay.push_str(t);
+        }
+        for (k, v) in &a.extra {
+            if k != "{{extraProperties}}" {
+                hay.push(' ');
+                hay.push_str(v);
+            }
+        }
+        let hay = hay.to_lowercase();
+        words.iter().all(|w| hay.contains(w))
     }
 
     impl AlertsWindow {
@@ -4473,6 +4748,8 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 last_fetch: None,
                 fetched_at: None,
                 ack_summary: None,
+                filter: String::new(),
+                days_text: String::new(),
             }
         }
     }
@@ -10043,14 +10320,50 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         if ansible_only { "agent_rem:ansible" } else { "agent_rem:fix" }.to_string()
     }
 
-    /// A right-aligned `-` as its own row at the top of a dialog body.
+    /// The `-` button, in the title bar just left of the window's own X.
     /// True when clicked; the caller then calls `dock.minimize(key)` after
     /// the window closure (the closure cannot borrow the dock).
+    ///
+    /// egui gives a window no way to add a title-bar widget, so this is a
+    /// small foreground area placed where the title bar is, worked out from
+    /// the window's rect and the same sizes egui lays the title bar out with
+    /// (a title bar is its heading height plus the frame margin; the X is a
+    /// square of that height at the right edge). It takes no room in the body.
+    /// It is hidden while another window is drawn over that spot, so it never
+    /// floats above a window in front of this one, and for the first frame,
+    /// when the window's rect is not known yet.
     fn minimize_row(ui: &mut egui::Ui) -> bool {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-            ui.small_button("-").on_hover_text("Minimize").clicked()
-        })
-        .inner
+        let ctx = ui.ctx().clone();
+        let win_layer = ui.layer_id();
+        let Some(outer) = ctx.memory(|m| m.area_rect(win_layer.id)) else {
+            return false;
+        };
+        let style = ctx.style();
+        let heading_h = ctx.fonts_mut(|f| f.row_height(&egui::TextStyle::Heading.resolve(&style)));
+        let title_h = heading_h.max(style.spacing.interact_size.y) + style.spacing.window_margin.sum().y;
+        let inner = outer.shrink(style.visuals.window_stroke.width);
+        let x_center = egui::pos2(inner.right() - title_h / 2.0, inner.top() + title_h / 2.0);
+        let size = egui::Vec2::splat(style.spacing.icon_width);
+        let center = egui::pos2(x_center.x - title_h / 2.0 - size.x / 2.0 - 4.0, x_center.y);
+        let rect = egui::Rect::from_center_size(center, size);
+        let area_id = egui::Id::new(("minimize_button", win_layer.id));
+        let area_layer = egui::LayerId::new(egui::Order::Foreground, area_id);
+        match ctx.layer_id_at(center) {
+            Some(l) if l == win_layer || l == area_layer => {}
+            _ => return false,
+        }
+        egui::Area::new(area_id)
+            .order(egui::Order::Foreground)
+            .fixed_pos(rect.min)
+            .interactable(true)
+            .show(&ctx, |ui| {
+                let (r, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+                let v = ui.style().interact(&resp);
+                let line = r.shrink(2.0).expand(v.expansion);
+                ui.painter().line_segment([line.left_center(), line.right_center()], v.fg_stroke);
+                resp.on_hover_text("Minimize").clicked()
+            })
+            .inner
     }
 
     /// One chip per minimized dialog. Click restores it. Text differs per
@@ -13385,6 +13698,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         agent_rem_run_seq: u64,
         /// The node-exporter deploy waiting on a bastion terminal, if any.
         agent_rem_node_run: Option<AgentRemNodeRun>,
+        /// Later environments of a multi-environment Ansible run, started one
+        /// at a time as the one before ends. `(dialog run id, plan)`.
+        agent_rem_node_queue: std::collections::VecDeque<(u64, AgentRemNodePlan)>,
         /// Active "Scripts → Bastion User Sync" dialog, if any.
         user_sync_dialog: Option<UserSyncDialog>,
         /// Whether the Bastion User Sync entry is shown to the current OS
@@ -14606,6 +14922,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 agent_remediation_cfg: features.agent_remediation.clone(),
                 agent_rem_run_seq: 0,
                 agent_rem_node_run: None,
+                agent_rem_node_queue: std::collections::VecDeque::new(),
                 disk_script_enabled: DISK_SCRIPT_VISIBLE,
                 fix_uuid_dialog: None,
                 fix_uuid_enabled: features
@@ -23821,7 +24138,16 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             let (box_value, box_env): (Option<String>, Option<String>) = self
                 .agent_rem_dialog
                 .as_ref()
-                .map(|d| (d.node.vault_password.clone(), d.node.env_name.clone()))
+                .map(|d| {
+                    // The form for this alert's environment, if the dialog
+                    // has one; otherwise the first (which then does not
+                    // match and is not used).
+                    let node = std::iter::once(&d.node)
+                        .chain(d.extra_nodes.iter())
+                        .find(|f| f.env_name.trim().eq_ignore_ascii_case(env.trim()))
+                        .unwrap_or(&d.node);
+                    (node.vault_password.clone(), node.env_name.clone())
+                })
                 .unzip();
             let vault_password = ne_vault_password_source(
                 box_value.as_deref(),
@@ -26086,9 +26412,15 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             // mutably for logging without fighting the window borrow.
             // `ack_all_running` lives on `self`, not `AlertsWindow` (see its
             // doc comment), so it's copied out here alongside the rest.
-            let (mut window_min, mut auto_refresh, ack_all_running) = {
+            let (mut window_min, mut auto_refresh, ack_all_running, mut filter_text, mut days_text) = {
                 let win = self.alerts_window.as_ref().expect("checked above");
-                (win.window_min, win.auto_refresh, self.ack_all_running)
+                (
+                    win.window_min,
+                    win.auto_refresh,
+                    self.ack_all_running,
+                    win.filter.clone(),
+                    win.days_text.clone(),
+                )
             };
             // Alert ids whose instance has scale-in protection, copied out for
             // the same reason: the closure cannot also read `self`.
@@ -26146,14 +26478,54 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     let error = win.error.clone();
                     let ack_summary = win.ack_summary.clone();
                     let fetched_at = win.fetched_at;
-                    let rows = win.rows.clone();
+                    let all_rows = win.rows.clone();
 
                     ui.horizontal(|ui| {
-                        let label = ALERT_WINDOWS
-                            .iter()
-                            .find(|(m, _)| *m == window_min)
-                            .map(|(_, l)| *l)
-                            .unwrap_or("Last 10 min");
+                        ui.label("Filter:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut filter_text)
+                                .hint_text("words in the summary, id, account, env, app, tags…")
+                                .desired_width(320.0),
+                        )
+                        .on_hover_text(
+                            "Shows only alerts containing every word typed (any case). \
+                             Copy and Acknowledge all follow what is shown.",
+                        );
+                        if !filter_text.is_empty() && ui.small_button("Clear").clicked() {
+                            filter_text.clear();
+                        }
+                        ui.separator();
+                        ui.label("Last");
+                        let days_resp = ui.add(
+                            egui::TextEdit::singleline(&mut days_text)
+                                .hint_text("days")
+                                .desired_width(44.0),
+                        );
+                        let days = parse_alert_days(&days_text);
+                        let go = ui
+                            .add_enabled(days.is_some(), egui::Button::new("days"))
+                            .on_hover_text(format!(
+                                "Look back this many days (1 to {ALERT_MAX_DAYS}) for closed \
+                                 alerts. Far back means more pages from the API, so it is slower."
+                            ));
+                        let enter = days_resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if let Some(d) = days {
+                            if (go.clicked() || enter) && window_min != d * 1440 {
+                                window_min = d * 1440;
+                                refresh_now = true;
+                            }
+                        }
+                    });
+                    // Everything below works on what is shown.
+                    let rows: Vec<alerts::Alert> = all_rows
+                        .iter()
+                        .filter(|a| alert_matches_filter(a, &filter_text))
+                        .cloned()
+                        .collect();
+
+                    ui.horizontal(|ui| {
+                        let label = alert_window_label(window_min);
                         egui::ComboBox::from_id_salt("alerts_window")
                             .selected_text(label)
                             .show_ui(ui, |ui| {
@@ -26188,8 +26560,12 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         if loading {
                             ui.spinner();
                         }
-                        if !rows.is_empty() {
-                            ui.label(format!("{} alert(s)", rows.len()));
+                        if !all_rows.is_empty() {
+                            if rows.len() == all_rows.len() {
+                                ui.label(format!("{} alert(s)", rows.len()));
+                            } else {
+                                ui.label(format!("{} of {} alert(s)", rows.len(), all_rows.len()));
+                            }
                         }
                         if let Some(t) = fetched_at {
                             ui.weak(format!("updated {}", t.format("%-I:%M:%S %p")));
@@ -26613,6 +26989,8 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 let changed = win.window_min != window_min;
                 win.window_min = window_min;
                 win.auto_refresh = auto_refresh;
+                win.filter = filter_text;
+                win.days_text = days_text;
                 let stale = win.auto_refresh
                     && win
                         .last_fetch
@@ -29707,7 +30085,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             &mut self,
             dlg: &mut AgentRemDialog,
             hosts: Vec<DiskScriptCandidate>,
-            node: Option<AgentRemNodePlan>,
+            node: Vec<AgentRemNodePlan>,
         ) {
             use ec2_manager::agent_remediation as ar;
             if !self.agent_remediation_enabled {
@@ -29726,14 +30104,19 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             if !dlg.agents.is_empty() {
                 what.push(format!("{} on {} host(s)", dlg.agents.label(), hosts.len()));
             }
-            if let Some(plan) = &node {
+            for plan in &node {
                 let names: Vec<String> = plan
                     .requests
                     .iter()
                     .map(|r| agent_rem_playbook_row(&r.playbook).1)
                     .collect();
                 what.push(format!(
-                    "{} ({}) via bastion {}",
+                    "{}{} ({}) via bastion {}",
+                    if plan.env_tag.is_empty() {
+                        String::new()
+                    } else {
+                        format!("[{}] ", plan.env_tag.to_ascii_uppercase())
+                    },
                     names.join(" + "),
                     plan.targets_desc,
                     plan.bastion_label
@@ -29817,8 +30200,32 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 let egui_ctx = self.egui_ctx.clone();
                 std::thread::spawn(move || run_agent_remediation_host(job, tx, egui_ctx));
             }
-            if let Some(plan) = node {
-                self.start_agent_rem_node_run(dlg, run_id, plan, &held);
+            // One environment at a time: each logs in to its own bastion, and
+            // only one Scripts run is in flight. The first starts now; the
+            // rest show as queued and are started by `poll_agent_rem_node_run`
+            // as each one ends.
+            let mut plans = node.into_iter();
+            if let Some(first) = plans.next() {
+                let queued: Vec<AgentRemNodePlan> = plans.collect();
+                for later in &queued {
+                    for (key, label) in agent_rem_plan_rows(later) {
+                        agent_rem_upsert_result(
+                            &mut dlg.results,
+                            AgentRemResult {
+                                instance_id: key,
+                                label,
+                                state: AgentRemState::Running(
+                                    "Queued: starts when the previous environment's run ends".to_string(),
+                                ),
+                            },
+                        );
+                    }
+                }
+                self.agent_rem_node_queue.clear();
+                self.start_agent_rem_node_run(dlg, run_id, first, &held);
+                for later in queued {
+                    self.agent_rem_node_queue.push_back((run_id, later));
+                }
             }
             // Every host refused (and no node run): nothing is running, so
             // nothing will ever send a result to clear the chip.
@@ -29836,16 +30243,19 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         fn agent_rem_node_failed(
             &mut self,
             dlg: &mut AgentRemDialog,
-            rows: &[(&'static str, String)],
+            rows: &[(String, String)],
             why: String,
         ) {
             for (key, label) in rows {
                 self.log_agent_remediation(LogLevel::Error, format!("{label}: not started - {why}"));
-                dlg.results.push(AgentRemResult {
-                    instance_id: (*key).to_string(),
-                    label: label.clone(),
-                    state: AgentRemState::Failed(format!("not started - {why}")),
-                });
+                agent_rem_upsert_result(
+                    &mut dlg.results,
+                    AgentRemResult {
+                        instance_id: key.clone(),
+                        label: label.clone(),
+                        state: AgentRemState::Failed(format!("not started - {why}")),
+                    },
+                );
             }
         }
 
@@ -29860,14 +30270,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             held: &HashMap<String, Arc<InFlightGuard>>,
         ) {
             use ec2_manager::ansible_deploy as ad;
-            let rows: Vec<(&'static str, String)> = plan
-                .requests
-                .iter()
-                .map(|r| {
-                    let (key, name) = agent_rem_playbook_row(&r.playbook);
-                    (key, format!("{name} on {} via {}", plan.targets_desc, plan.bastion_label))
-                })
-                .collect();
+            let rows = agent_rem_plan_rows(&plan);
             let Some(first) = plan.requests.first() else {
                 return;
             };
@@ -29941,6 +30344,29 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 label: format!("ansible {}", plan.bastion_id),
                 queued_at: Instant::now(),
             });
+            if !plan.skipped.is_empty() {
+                let list = plan.skipped.join(", ");
+                self.log_agent_remediation(
+                    LogLevel::Warn,
+                    format!("not running, so not touched ({}): {list}", plan.skipped.len()),
+                );
+                agent_rem_upsert_result(
+                    &mut dlg.results,
+                    AgentRemResult {
+                        instance_id: agent_rem_row_key("ansible:skipped", &plan.env_tag),
+                        label: format!(
+                            "{}Not running, not attempted ({})",
+                            if plan.env_tag.is_empty() {
+                                String::new()
+                            } else {
+                                format!("[{}] ", plan.env_tag.to_ascii_uppercase())
+                            },
+                            plan.skipped.len()
+                        ),
+                        state: AgentRemState::Succeeded(list),
+                    },
+                );
+            }
             for r in &plan.requests {
                 self.log_agent_remediation(
                     LogLevel::Info,
@@ -29960,7 +30386,13 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 .iter()
                 .map(|(r, nonce)| {
                     let (key, name) = agent_rem_playbook_row(&r.playbook);
-                    AgentRemNodeJob { key, name, nonce: nonce.clone(), done: false, started: false }
+                    AgentRemNodeJob {
+                        key: agent_rem_row_key(key, &plan.env_tag),
+                        name,
+                        nonce: nonce.clone(),
+                        done: false,
+                        started: false,
+                    }
                 })
                 .collect();
             self.agent_rem_node_run = Some(AgentRemNodeRun {
@@ -29983,11 +30415,14 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 _claims: claims,
             });
             for (key, label) in rows {
-                dlg.results.push(AgentRemResult {
-                    instance_id: key.to_string(),
-                    label,
-                    state: AgentRemState::Running("Logging in to the bastion…".to_string()),
-                });
+                agent_rem_upsert_result(
+                    &mut dlg.results,
+                    AgentRemResult {
+                        instance_id: key,
+                        label,
+                        state: AgentRemState::Running("Logging in to the bastion…".to_string()),
+                    },
+                );
             }
             // Watch it happen: the terminal is where the playbook runs.
             self.main_tab = MainTab::Connections;
@@ -29998,6 +30433,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         /// closed under it, or when it has waited too long.
         fn poll_agent_rem_node_run(&mut self, ctx: &egui::Context) {
             use ec2_manager::ansible_deploy as ad;
+            if self.agent_rem_node_run.is_none() {
+                self.start_next_queued_node_run(ctx);
+            }
             let Some(run) = self.agent_rem_node_run.as_ref() else {
                 return;
             };
@@ -30006,12 +30444,12 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 return;
             }
             let (tab_id, started, seen, run_id) = (run.tab_id, run.started, run.seen, run.run_id);
-            let pending: Vec<(usize, String, &'static str)> = run
+            let pending: Vec<(usize, String, String)> = run
                 .jobs
                 .iter()
                 .enumerate()
                 .filter(|(_, j)| !j.done)
-                .map(|(i, j)| (i, j.nonce.clone(), j.key))
+                .map(|(i, j)| (i, j.nonce.clone(), j.key.clone()))
                 .collect();
             if let Some(r) = self.agent_rem_node_run.as_mut() {
                 r.last_poll = Instant::now();
@@ -30133,9 +30571,59 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 };
                 self.handle_agent_rem_event(AgentRemEvent::Progress {
                     run_id,
-                    instance_id: key.to_string(),
+                    instance_id: key,
                     text: phase,
                 });
+            }
+        }
+
+        /// Start the next queued environment of a multi-environment run, once
+        /// nothing else is running. Waits (without losing its place) while
+        /// another Scripts run still holds the terminal.
+        fn start_next_queued_node_run(&mut self, ctx: &egui::Context) {
+            if self.agent_rem_node_queue.is_empty() {
+                return;
+            }
+            ctx.request_repaint_after(AGENT_REM_NODE_POLL);
+            if self.vault_health_run.is_some()
+                || self.create_user_run.is_some()
+                || self.vault_iam_run.is_some()
+                || self.pending_delete.is_some()
+                || !self.pending_script_runs.is_empty()
+            {
+                return;
+            }
+            let Some((run_id, plan)) = self.agent_rem_node_queue.pop_front() else {
+                return;
+            };
+            // The dialog it reports into, if it is still open on that run; a
+            // closed dialog still gets its log lines.
+            let mut dlg = match self.agent_rem_dialog.take() {
+                Some(d) if d.run_id == run_id => d,
+                other => {
+                    self.agent_rem_dialog = other;
+                    AgentRemDialog::new()
+                }
+            };
+            let was_open = self.agent_rem_dialog.is_none();
+            self.start_agent_rem_node_run(&mut dlg, run_id, plan, &HashMap::new());
+            // An environment refused at the start leaves nothing running to
+            // report later, so say how the run ended here.
+            if dlg.run_id == run_id && !dlg.busy() {
+                let total = dlg.results.len();
+                let ok = dlg
+                    .results
+                    .iter()
+                    .filter(|r| matches!(r.state, AgentRemState::Succeeded(_)))
+                    .count();
+                self.dock.report(
+                    &agent_rem_dock_key(dlg.ansible_only),
+                    if ok == total { DockStatus::Good } else { DockStatus::Bad },
+                    &format!("{ok} of {total} item(s) succeeded"),
+                );
+            }
+            if was_open && dlg.run_id == run_id {
+                self.agent_rem_dialog = Some(dlg);
             }
         }
 
@@ -30158,7 +30646,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 return;
             }
             job.done = true;
-            let (key, nonce, name) = (job.key, job.nonce.clone(), job.name.to_ascii_lowercase());
+            let (key, nonce, name) = (job.key.clone(), job.nonce.clone(), job.name.to_ascii_lowercase());
             run.prev_done_at = Some(Instant::now());
             let (run_id, check, bastion_label, secrets_owned) =
                 (run.run_id, run.check, run.bastion_label.clone(), run.secrets.clone());
@@ -30215,7 +30703,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             );
             self.handle_agent_rem_event(AgentRemEvent::Done {
                 run_id,
-                instance_id: key.to_string(),
+                instance_id: key,
                 ok,
                 text: summary,
             });
@@ -30385,173 +30873,223 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 }
             }
             let app_with_agents = want_agents && !app_groups.is_empty();
-            let mixed_envs = host_envs.len() > 1;
+            // One Ansible form per environment the hosts are in. They leave
+            // the dialog for the frame (and go back before anything else
+            // reads it): the first carries the ticks, the rest follow the
+            // hosts, so an environment's section appears with its first host
+            // and goes with its last.
             if want_node {
-                let (profile, env) = host_envs.first().cloned().unwrap_or_default();
-                dlg.node.env_profile_id = profile;
-                dlg.node.env_name = env;
+                agent_rem_sync_forms(&mut dlg.node, &mut dlg.extra_nodes, &host_envs);
             }
-            let node_instances = if want_node {
-                self.env_instances(&dlg.node.env_profile_id, &dlg.node.env_name)
-            } else {
-                Vec::new()
-            };
-            let node_bastions: Vec<(String, String)> = if want_node {
-                node_bastion_candidates(
-                    &node_instances,
-                    &self.primary_bastion_filter,
-                    &self.secondary_bastion_filter,
-                )
-            } else {
-                Vec::new()
-            };
+            let mut forms: Vec<AgentRemNodeForm> =
+                vec![std::mem::replace(&mut dlg.node, AgentRemNodeForm::new())];
+            forms.append(&mut dlg.extra_nodes);
+            let multi_env = want_node && forms.len() > 1;
+            let mut node_views: Vec<AgentRemNodeView> = Vec::new();
             if want_node {
-                if !dlg.node.bastion_id.is_empty()
-                    && !node_bastions.iter().any(|(id, _)| *id == dlg.node.bastion_id)
-                {
-                    dlg.node.bastion_id.clear();
-                    dlg.node.bastion_label.clear();
-                }
-                if dlg.node.bastion_id.is_empty() {
-                    let primary = bastion_candidates(&node_instances, &self.primary_bastion_filter);
-                    let pick = primary
-                        .into_iter()
-                        .find(|(id, _)| node_bastions.iter().any(|(n, _)| n == id))
-                        .or_else(|| node_bastions.first().cloned());
-                    if let Some((id, name)) = pick {
-                        dlg.node.bastion_label = if name.trim().is_empty() {
-                            format!("(no name)  {id}")
-                        } else {
-                            format!("{name}  {id}")
-                        };
-                        dlg.node.bastion_id = id;
-                    }
-                }
-                if !dlg.node.login_user_edited {
-                    dlg.node.login_user = self
-                        .config
-                        .person_login(&dlg.node.env_profile_id, &dlg.node.env_name)
-                        .unwrap_or_else(|| {
-                            self.config
-                                .resolve_ssh_user(&dlg.node.env_profile_id, &dlg.node.env_name)
-                        });
-                }
-            }
-            let node_bastion_name: String = node_bastions
-                .iter()
-                .find(|(id, _)| *id == dlg.node.bastion_id)
-                .map(|(_, n)| n.trim().to_string())
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| dlg.node.bastion_id.clone());
-            if want_node {
-                if !dlg.node.ansible_dir_edited {
-                    dlg.node.ansible_dir = ec2_manager::ansible_deploy::default_ansible_dir();
-                }
-                if !dlg.node.key_edited {
-                    dlg.node.key_path =
-                        ec2_manager::ansible_deploy::default_key_path(&node_bastion_name);
-                }
-            }
-            let selected_ids: Vec<String> =
-                selected.iter().flatten().map(|c| c.id.clone()).collect();
-            let node_targets = if want_node {
-                let lookup = |id: &str| -> Option<NodeInstanceInfo> {
-                    self.profile_inventory_cache
-                        .values()
-                        .find_map(|(inv, _)| inv.instances.iter().find(|i| i.instance_id == id))
-                        .map(|i| NodeInstanceInfo {
-                            private_dns: i.private_dns.clone(),
-                            application: i.tags.get("ApplicationName").cloned(),
-                            env: instance_env(i),
-                        })
-                };
-                node_exporter_targets_with_apps(
-                    dlg.node.target_kind,
-                    &dlg.node.targets,
-                    &selected_ids,
-                    &app_groups,
-                    &dlg.node.env_name,
-                    &lookup,
-                )
-            } else {
-                Ok(NodeTargets::default())
-            };
-            let node_targets_desc = match &node_targets {
-                Ok(t) if t.hosts > 0 && !t.whole.is_empty() => format!(
-                    "{} host(s) plus every host in {}",
-                    t.hosts,
-                    t.whole.join(", ")
-                ),
-                Ok(t) if t.hosts > 0 => {
-                    format!("{} host(s) in {}", t.hosts, t.groups.join(", "))
-                }
-                Ok(t) => format!("every host in {}", t.groups.join(", ")),
-                Err(_) => String::new(),
-            };
-            let node_request: std::result::Result<Vec<ec2_manager::ansible_deploy::DeployRequest>, String> =
-                if !want_node {
-                    Err(String::new())
-                } else {
-                    match &node_targets {
-                        Err(e) => Err(e.clone()),
-                        Ok(_) if dlg.node.bastion_id.is_empty() => Err("Choose the bastion.".to_string()),
-                        Ok(t) => {
-                            let mut playbooks: Vec<String> = Vec::new();
-                            if dlg.ansible_only {
-                                playbooks.push(dlg.playbook.trim().to_string());
-                            } else {
-                                if dlg.node.enabled {
-                                    playbooks.push(ec2_manager::ansible_deploy::NODE_EXPORTER_PLAYBOOK.to_string());
-                                }
-                                if dlg.node.filebeat {
-                                    playbooks.push(ec2_manager::ansible_deploy::FILEBEAT_PLAYBOOK.to_string());
-                                }
-                            }
-                            playbooks
-                                .into_iter()
-                                .map(|playbook| {
-                                    let req = ec2_manager::ansible_deploy::DeployRequest {
-                                        playbook,
-                                        login_user: dlg.node.login_user.trim().to_string(),
-                                        ansible_dir: dlg.node.ansible_dir.trim().to_string(),
-                                        env: dlg.node.env_name.clone(),
-                                        inventory: dlg.node.inventory.trim().to_string(),
-                                        key_path: dlg.node.key_path.trim().to_string(),
-                                        vault_password: dlg.node.vault_password.clone(),
-                                        groups: t.groups.clone(),
-                                        limit: t.limit.clone(),
-                                        check: dlg.dry_run,
-                                    };
-                                    req.validate().map(|_| req)
-                                })
-                                .collect()
+                for form in forms.iter_mut() {
+                    let (profile, env) = (form.env_profile_id.clone(), form.env_name.clone());
+                    let in_env = |p: &str, e: Option<&str>| {
+                        p == profile && e.unwrap_or("").trim().eq_ignore_ascii_case(env.trim())
+                    };
+                    // Only this environment's hosts and groups: its inventory
+                    // is the one that run reads.
+                    let form_ids: Vec<String> = selected
+                        .iter()
+                        .flatten()
+                        .filter(|c| in_env(&c.profile_id, c.env.as_deref()))
+                        .map(|c| c.id.clone())
+                        .collect();
+                    let mut form_groups: Vec<String> = Vec::new();
+                    for a in app_sels.iter().flatten().filter(|a| in_env(&a.profile_id, a.env.as_deref())) {
+                        if !form_groups.contains(&a.app) {
+                            form_groups.push(a.app.clone());
                         }
                     }
-                };
-            let node_live = self
-                .profile_inventory_cache
-                .get(&dlg.node.env_profile_id)
-                .is_some_and(|(_, c)| c.mode == Mode::Live);
-            let node_auth = if want_node {
-                self.script_env_auth_warning(&dlg.node.env_profile_id)
-            } else {
-                None
-            };
-            let node_problem: Option<String> = if !want_node {
-                None
-            } else if dlg.node.env_profile_id.is_empty() {
-                Some("Choose the host(s) above: the deploy uses their environment.".to_string())
-            } else if mixed_envs {
-                Some("The hosts are in more than one environment; an Ansible deploy runs against one inventory.".to_string())
-            } else if !node_live {
-                Some("Live mode only: this profile is Sim.".to_string())
-            } else if let Some(w) = node_auth {
-                Some(w)
-            } else {
-                node_request.as_ref().err().cloned()
-            };
+                    let node_instances = self.env_instances(&form.env_profile_id, &form.env_name);
+                    let node_bastions: Vec<(String, String)> = node_bastion_candidates(
+                        &node_instances,
+                        &self.primary_bastion_filter,
+                        &self.secondary_bastion_filter,
+                    );
+                    if !form.bastion_id.is_empty()
+                        && !node_bastions.iter().any(|(id, _)| *id == form.bastion_id)
+                    {
+                        form.bastion_id.clear();
+                        form.bastion_label.clear();
+                    }
+                    if form.bastion_id.is_empty() {
+                        let primary = bastion_candidates(&node_instances, &self.primary_bastion_filter);
+                        let pick = primary
+                            .into_iter()
+                            .find(|(id, _)| node_bastions.iter().any(|(n, _)| n == id))
+                            .or_else(|| node_bastions.first().cloned());
+                        if let Some((id, name)) = pick {
+                            form.bastion_label = if name.trim().is_empty() {
+                                format!("(no name)  {id}")
+                            } else {
+                                format!("{name}  {id}")
+                            };
+                            form.bastion_id = id;
+                        }
+                    }
+                    if !form.login_user_edited {
+                        form.login_user = self
+                            .config
+                            .person_login(&form.env_profile_id, &form.env_name)
+                            .unwrap_or_else(|| {
+                                self.config.resolve_ssh_user(&form.env_profile_id, &form.env_name)
+                            });
+                    }
+                    let bastion_name: String = node_bastions
+                        .iter()
+                        .find(|(id, _)| *id == form.bastion_id)
+                        .map(|(_, n)| n.trim().to_string())
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| form.bastion_id.clone());
+                    if !form.ansible_dir_edited {
+                        form.ansible_dir = ec2_manager::ansible_deploy::default_ansible_dir();
+                    }
+                    if !form.key_edited {
+                        form.key_path = ec2_manager::ansible_deploy::default_key_path(&bastion_name);
+                    }
+                    let targets = {
+                        let lookup = |id: &str| -> Option<NodeInstanceInfo> {
+                            self.profile_inventory_cache
+                                .values()
+                                .find_map(|(inv, _)| inv.instances.iter().find(|i| i.instance_id == id))
+                                .map(|i| NodeInstanceInfo {
+                                    private_dns: i.private_dns.clone(),
+                                    application: i.tags.get("ApplicationName").cloned(),
+                                    env: instance_env(i),
+                                })
+                        };
+                        node_exporter_targets_with_apps(
+                            form.target_kind,
+                            &form.targets,
+                            &form_ids,
+                            &form_groups,
+                            &form.env_name,
+                            &lookup,
+                        )
+                    };
+                    let mut targets = targets;
+                    let mut skipped: Vec<SkippedHost> = Vec::new();
+                    if let Ok(t) = targets.as_mut() {
+                        let members: Vec<GroupMember> = self
+                            .profile_inventory_cache
+                            .get(&form.env_profile_id)
+                            .map(|(inv, _)| {
+                                inv.instances
+                                    .iter()
+                                    .filter(|i| {
+                                        instance_env(i).unwrap_or_default().trim().eq_ignore_ascii_case(env.trim())
+                                    })
+                                    .map(|i| GroupMember {
+                                        id: i.instance_id.clone(),
+                                        name: i.name.clone().unwrap_or_default(),
+                                        dns: i.private_dns.clone(),
+                                        state: i.state.clone(),
+                                        app: i.tags.get("ApplicationName").cloned().unwrap_or_default(),
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        match exclude_stopped_hosts(t, &members) {
+                            Ok(s) => skipped = s,
+                            Err(e) => targets = Err(e),
+                        }
+                    }
+                    let targets_desc = match &targets {
+                        Ok(t) if t.hosts > 0 && !t.whole.is_empty() => format!(
+                            "{} host(s) plus every host in {}",
+                            t.hosts,
+                            t.whole.join(", ")
+                        ),
+                        Ok(t) if t.hosts > 0 => {
+                            format!("{} host(s) in {}", t.hosts, t.groups.join(", "))
+                        }
+                        Ok(t) => format!("every host in {}", t.groups.join(", ")),
+                        Err(_) => String::new(),
+                    };
+                    let request: std::result::Result<Vec<ec2_manager::ansible_deploy::DeployRequest>, String> =
+                        match &targets {
+                            Err(e) => Err(e.clone()),
+                            Ok(_) if form.bastion_id.is_empty() => Err("Choose the bastion.".to_string()),
+                            Ok(t) => {
+                                let mut playbooks: Vec<String> = Vec::new();
+                                if dlg.ansible_only {
+                                    playbooks.push(dlg.playbook.trim().to_string());
+                                } else {
+                                    if form.enabled {
+                                        playbooks.push(ec2_manager::ansible_deploy::NODE_EXPORTER_PLAYBOOK.to_string());
+                                    }
+                                    if form.filebeat {
+                                        playbooks.push(ec2_manager::ansible_deploy::FILEBEAT_PLAYBOOK.to_string());
+                                    }
+                                }
+                                playbooks
+                                    .into_iter()
+                                    .map(|playbook| {
+                                        let req = ec2_manager::ansible_deploy::DeployRequest {
+                                            playbook,
+                                            login_user: form.login_user.trim().to_string(),
+                                            ansible_dir: form.ansible_dir.trim().to_string(),
+                                            env: form.env_name.clone(),
+                                            inventory: form.inventory.trim().to_string(),
+                                            key_path: form.key_path.trim().to_string(),
+                                            vault_password: form.vault_password.clone(),
+                                            groups: t.groups.clone(),
+                                            limit: t.limit.clone(),
+                                            check: dlg.dry_run,
+                                        };
+                                        req.validate().map(|_| req)
+                                    })
+                                    .collect()
+                            }
+                        };
+                    let live = self
+                        .profile_inventory_cache
+                        .get(&form.env_profile_id)
+                        .is_some_and(|(_, c)| c.mode == Mode::Live);
+                    let auth = self.script_env_auth_warning(&form.env_profile_id);
+                    let problem: Option<String> = if form.env_profile_id.is_empty() {
+                        Some("Choose the host(s) above: the deploy uses their environment.".to_string())
+                    } else if !live {
+                        Some("Live mode only: this profile is Sim.".to_string())
+                    } else if let Some(w) = auth {
+                        Some(w)
+                    } else {
+                        request.as_ref().err().cloned()
+                    };
+                    node_views.push(AgentRemNodeView {
+                        skipped,
+                        heading: form.env_name.to_uppercase(),
+                        bastions: node_bastions,
+                        bastion_name,
+                        ids: form_ids,
+                        targets,
+                        targets_desc,
+                        request,
+                        problem,
+                    });
+                }
+            }
+            let node_problem: Option<String> = node_views.iter().find_map(|v| v.problem.clone());
             let problems = (rows_needed && rows_problem) || node_problem.is_some() || app_with_agents;
             let ready = !nothing_ticked && !problems && !busy && (dlg.dry_run || dlg.confirm);
+            let node_targets_desc = node_views
+                .iter()
+                .filter(|v| !v.targets_desc.is_empty())
+                .map(|v| {
+                    if multi_env {
+                        format!("{}: {}", v.heading, v.targets_desc)
+                    } else {
+                        v.targets_desc.clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
             let confirm_text = {
                 let mut parts: Vec<String> = Vec::new();
                 if want_agents {
@@ -30566,10 +31104,10 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     if dlg.ansible_only {
                         what.push(dlg.playbook.trim().to_string());
                     }
-                    if dlg.node.enabled {
+                    if forms[0].enabled {
                         what.push("node exporter".to_string());
                     }
-                    if dlg.node.filebeat {
+                    if forms[0].filebeat {
                         what.push("filebeat".to_string());
                     }
                     parts.push(if node_targets_desc.is_empty() {
@@ -30627,11 +31165,11 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                 "Qualys: reinstall the cloud agent over SSM (Missing-Qualys-Info)",
                             );
                             ui.checkbox(
-                                &mut dlg.node.enabled,
+                                &mut forms[0].enabled,
                                 "Deploy Node Exporter: run the Ansible playbook from a bastion (Missing-Node-Exporter-Info)",
                             );
                             ui.checkbox(
-                                &mut dlg.node.filebeat,
+                                &mut forms[0].filebeat,
                                 "Deploy Filebeat: run the Ansible playbook from a bastion (Missing-Filebeat-Info)",
                             );
                             ui.add_space(6.0);
@@ -30829,113 +31367,146 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                             add_row = true;
                         }
 
-                        if dlg.node.any() || dlg.ansible_only {
-                            ui.add_space(8.0);
-                            ui.separator();
-                            ui.label(egui::RichText::new("Ansible deploys (from a bastion)").strong());
-                            egui::Grid::new("agent_rem_node_grid")
-                                .num_columns(2)
-                                .spacing([10.0, 6.0])
-                                .show(ui, |ui| {
-                                    if dlg.ansible_only {
-                                        ui.label("Playbook (yaml):");
-                                        ui.add(
-                                            egui::TextEdit::singleline(&mut dlg.playbook)
-                                                .hint_text("e.g. deploy_filebeat_no_tls.yaml")
-                                                .desired_width(320.0),
+                        if want_node {
+                            for fi in 0..forms.len() {
+                                let view = &node_views[fi];
+                                ui.add_space(8.0);
+                                ui.separator();
+                                ui.label(
+                                    egui::RichText::new(if multi_env {
+                                        format!(
+                                            "Ansible deploys (from a bastion) \u{2014} {}",
+                                            if view.heading.is_empty() {
+                                                "(the hosts' account)".to_string()
+                                            } else {
+                                                view.heading.clone()
+                                            }
+                                        )
+                                    } else {
+                                        "Ansible deploys (from a bastion)".to_string()
+                                    })
+                                    .strong(),
+                                );
+                                let form = &mut forms[fi];
+                                egui::Grid::new(("agent_rem_node_grid", fi))
+                                    .num_columns(2)
+                                    .spacing([10.0, 6.0])
+                                    .show(ui, |ui| {
+                                        if dlg.ansible_only && fi == 0 {
+                                            ui.label("Playbook (yaml):");
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut dlg.playbook)
+                                                    .hint_text("e.g. deploy_filebeat_no_tls.yaml")
+                                                    .desired_width(320.0),
+                                            );
+                                            ui.end_row();
+                                        }
+                                        ui.label("Environment:");
+                                        ui.label(if form.env_profile_id.is_empty() {
+                                            "choose a host above".to_string()
+                                        } else if form.env_name.is_empty() {
+                                            "(the hosts' account)".to_string()
+                                        } else {
+                                            format!("{}  (from the hosts above)", form.env_name.to_uppercase())
+                                        });
+                                        ui.end_row();
+
+                                        Self::bastion_combo_ui(
+                                            ui,
+                                            &format!("agent_rem_node_bastion_{fi}"),
+                                            "Bastion:",
+                                            "",
+                                            &mut form.bastion_id,
+                                            &mut form.bastion_label,
+                                            &view.bastions,
                                         );
                                         ui.end_row();
-                                    }
-                                    ui.label("Environment:");
-                                    ui.label(if dlg.node.env_profile_id.is_empty() {
-                                        "choose a host above".to_string()
-                                    } else if dlg.node.env_name.is_empty() {
-                                        "(the hosts' account)".to_string()
-                                    } else {
-                                        format!("{}  (from the hosts above)", dlg.node.env_name.to_uppercase())
-                                    });
-                                    ui.end_row();
 
-                                    Self::bastion_combo_ui(
-                                        ui,
-                                        "agent_rem_node_bastion",
-                                        "Bastion:",
-                                        "",
-                                        &mut dlg.node.bastion_id,
-                                        &mut dlg.node.bastion_label,
-                                        &node_bastions,
-                                    );
-                                    ui.end_row();
+                                        ui.label("Username:");
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add(
+                                                    egui::TextEdit::singleline(&mut form.login_user)
+                                                        .hint_text("firstname.lastname")
+                                                        .desired_width(220.0),
+                                                )
+                                                .changed()
+                                            {
+                                                form.login_user_edited = true;
+                                            }
+                                            ui.checkbox(&mut form.save_login, "Save for next time")
+                                                .on_hover_text(
+                                                    "Remember this username as the default for the \
+                                                     Ansible deploys, in every environment.",
+                                                );
+                                        });
+                                        ui.end_row();
 
-                                    ui.label("Username:");
-                                    ui.horizontal(|ui| {
+                                        ui.label("Ansible directory:");
                                         if ui
                                             .add(
-                                                egui::TextEdit::singleline(&mut dlg.node.login_user)
-                                                    .hint_text("firstname.lastname")
-                                                    .desired_width(220.0),
+                                                egui::TextEdit::singleline(&mut form.ansible_dir)
+                                                    .desired_width(320.0),
                                             )
                                             .changed()
                                         {
-                                            dlg.node.login_user_edited = true;
+                                            form.ansible_dir_edited = true;
                                         }
-                                        ui.checkbox(&mut dlg.node.save_login, "Save for next time")
-                                            .on_hover_text(
-                                                "Remember this username as the default for the \
-                                                 Ansible deploys, in every environment.",
-                                            );
+                                        ui.end_row();
+
+                                        ui.label("SSH key:");
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut form.key_path)
+                                                    .desired_width(320.0),
+                                            )
+                                            .changed()
+                                        {
+                                            form.key_edited = true;
+                                        }
+                                        ui.end_row();
+
+                                        ui.label("Ansible vault password:");
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut form.vault_password)
+                                                .password(true)
+                                                .desired_width(320.0),
+                                        );
+                                        ui.end_row();
+
+                                        ui.label("Inventory (optional):");
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut form.inventory)
+                                                .hint_text("blank = the environment's dynamic inventory")
+                                                .desired_width(320.0),
+                                        );
+                                        ui.end_row();
                                     });
-                                    ui.end_row();
-
-                                    ui.label("Ansible directory:");
-                                    if ui
-                                        .add(
-                                            egui::TextEdit::singleline(&mut dlg.node.ansible_dir)
-                                                .desired_width(320.0),
-                                        )
-                                        .changed()
-                                    {
-                                        dlg.node.ansible_dir_edited = true;
-                                    }
-                                    ui.end_row();
-
-                                    ui.label("SSH key:");
-                                    if ui
-                                        .add(
-                                            egui::TextEdit::singleline(&mut dlg.node.key_path)
-                                                .desired_width(320.0),
-                                        )
-                                        .changed()
-                                    {
-                                        dlg.node.key_edited = true;
-                                    }
-                                    ui.end_row();
-
-                                    ui.label("Ansible vault password:");
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut dlg.node.vault_password)
-                                            .password(true)
-                                            .desired_width(320.0),
+                                if let Ok(t) = &view.targets {
+                                    ui.weak(format!(
+                                        "Plays against ApplicationName {}: {}",
+                                        t.groups.join(", "),
+                                        view.targets_desc
+                                    ));
+                                }
+                                if !view.skipped.is_empty() {
+                                    note_label(
+                                        ui,
+                                        amber,
+                                        &format!(
+                                            "Not running, so not touched ({}): {}",
+                                            view.skipped.len(),
+                                            view.skipped
+                                                .iter()
+                                                .map(SkippedHost::describe)
+                                                .collect::<Vec<_>>()
+                                                .join(", ")
+                                        ),
                                     );
-                                    ui.end_row();
-
-                                    ui.label("Inventory (optional):");
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut dlg.node.inventory)
-                                            .hint_text("blank = the environment's dynamic inventory")
-                                            .desired_width(320.0),
-                                    );
-                                    ui.end_row();
-                                });
-                            if let Ok(t) = &node_targets {
-                                ui.weak(format!(
-                                    "Plays against ApplicationName {}: {}",
-                                    t.groups.join(", "),
-                                    node_targets_desc
-                                ));
-                            }
-                            if let Some(p) = &node_problem {
-                                note_label(ui, red, p.as_str());
+                                }
+                                if let Some(p) = &view.problem {
+                                    note_label(ui, red, p.as_str());
+                                }
                             }
                             ui.separator();
                         }
@@ -31077,41 +31648,66 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     dlg.hosts.remove(i);
                 }
             }
+            // What Run starts, worked out while the forms are still out of the
+            // dialog: the agent hosts, one plan per environment, the logins
+            // to remember.
+            let mut run_args: Option<(Vec<DiskScriptCandidate>, Vec<AgentRemNodePlan>, Vec<String>)> = None;
             if do_run && ready {
                 let hosts: Vec<DiskScriptCandidate> = if want_agents {
                     selected.into_iter().flatten().collect()
                 } else {
                     Vec::new()
                 };
-                let plan = if want_node {
-                    let (claim_ids, claim_keys) = match &node_targets {
-                        Ok(t) => self.agent_rem_node_claims(
-                            dlg.node.target_kind,
-                            &dlg.node.targets,
-                            &selected_ids,
-                            &t.whole,
-                            &dlg.node.env_profile_id,
-                            &dlg.node.env_name,
-                        ),
-                        Err(_) => (Vec::new(), Vec::new()),
-                    };
-                    node_request.ok().map(|requests| AgentRemNodePlan {
-                        requests,
-                        env_profile_id: dlg.node.env_profile_id.clone(),
-                        bastion_id: dlg.node.bastion_id.clone(),
-                        bastion_label: node_bastion_name.clone(),
-                        targets_desc: node_targets_desc.clone(),
-                        claim_ids,
-                        claim_keys,
-                    })
-                } else {
-                    None
-                };
-                self.start_agent_rem_run(&mut dlg, hosts, plan);
+                let mut plans: Vec<AgentRemNodePlan> = Vec::new();
+                let mut logins: Vec<String> = Vec::new();
+                if want_node {
+                    for (form, view) in forms.iter().zip(node_views) {
+                        let (claim_ids, claim_keys) = match &view.targets {
+                            Ok(t) => self.agent_rem_node_claims(
+                                form.target_kind,
+                                &form.targets,
+                                &view.ids,
+                                &t.whole,
+                                &form.env_profile_id,
+                                &form.env_name,
+                            ),
+                            Err(_) => (Vec::new(), Vec::new()),
+                        };
+                        if let Ok(requests) = view.request {
+                            plans.push(AgentRemNodePlan {
+                                requests,
+                                env_profile_id: form.env_profile_id.clone(),
+                                bastion_id: form.bastion_id.clone(),
+                                bastion_label: view.bastion_name.clone(),
+                                targets_desc: view.targets_desc.clone(),
+                                skipped: view.skipped.iter().map(SkippedHost::describe).collect(),
+                                env_tag: if !multi_env {
+                                    String::new()
+                                } else if form.env_name.trim().is_empty() {
+                                    form.env_profile_id.clone()
+                                } else {
+                                    form.env_name.trim().to_string()
+                                },
+                                claim_ids,
+                                claim_keys,
+                            });
+                        }
+                        if form.save_login {
+                            let user = form.login_user.trim().to_string();
+                            if !user.is_empty() {
+                                logins.push(user);
+                            }
+                        }
+                    }
+                }
+                run_args = Some((hosts, plans, logins));
+            }
+            agent_rem_restore_forms(&mut dlg, forms);
+            if let Some((hosts, plans, logins)) = run_args {
+                self.start_agent_rem_run(&mut dlg, hosts, plans);
                 // Remember the username once the run has been accepted.
-                if want_node && dlg.node.save_login {
-                    let user = dlg.node.login_user.trim().to_string();
-                    if !user.is_empty() && self.config.ansible_login.as_deref() != Some(user.as_str()) {
+                for user in logins.into_iter().take(1) {
+                    if self.config.ansible_login.as_deref() != Some(user.as_str()) {
                         self.config.ansible_login = Some(user.clone());
                         let _ = self.config.save();
                         self.log_agent_remediation(
@@ -85883,6 +86479,233 @@ fed_expire = 4000000000
             assert!(start.contains("Mode::Live"), "live mode only");
         }
 
+
+        fn env_pair(profile: &str, env: &str) -> (String, String) {
+            (profile.to_string(), env.to_string())
+        }
+
+        /// A form with a typed vault password, standing for one environment.
+        fn typed_form(profile: &str, env: &str, password: &str) -> AgentRemNodeForm {
+            let mut f = AgentRemNodeForm::new();
+            f.env_profile_id = profile.to_string();
+            f.env_name = env.to_string();
+            f.vault_password = password.to_string();
+            f
+        }
+
+        #[test]
+        fn a_second_environment_gets_its_own_section_and_the_first_keeps_what_was_typed() {
+            let mut node = typed_form("a1", "DEV1", "dev1-pw");
+            node.enabled = true;
+            let mut extras = Vec::new();
+            agent_rem_sync_forms(&mut node, &mut extras, &[env_pair("a1", "DEV1"), env_pair("a1", "DEV2")]);
+            assert_eq!(extras.len(), 1);
+            assert_eq!(node.vault_password, "dev1-pw");
+            assert_eq!(extras[0].env_name, "DEV2");
+            assert_eq!(extras[0].vault_password, "", "a new environment starts blank");
+            assert!(extras[0].enabled, "the ticks apply to every environment");
+        }
+
+        #[test]
+        fn removing_an_environments_last_host_removes_its_section() {
+            let mut node = typed_form("a1", "DEV1", "dev1-pw");
+            let mut extras = vec![typed_form("a1", "DEV2", "dev2-pw")];
+            agent_rem_sync_forms(&mut node, &mut extras, &[env_pair("a1", "DEV1")]);
+            assert!(extras.is_empty());
+            assert_eq!(node.vault_password, "dev1-pw");
+        }
+
+        #[test]
+        fn removing_the_first_environment_hands_the_first_slot_to_the_next_with_its_own_state() {
+            let mut node = typed_form("a1", "DEV1", "dev1-pw");
+            let mut extras = vec![typed_form("a1", "DEV2", "dev2-pw")];
+            agent_rem_sync_forms(&mut node, &mut extras, &[env_pair("a1", "DEV2")]);
+            assert!(extras.is_empty());
+            assert_eq!(node.env_name, "DEV2");
+            assert_eq!(node.vault_password, "dev2-pw", "DEV2 keeps its own password, never DEV1's");
+        }
+
+        #[test]
+        fn a_form_is_matched_by_account_and_environment_ignoring_case() {
+            let mut node = typed_form("a1", "dev1", "pw");
+            let mut extras = Vec::new();
+            agent_rem_sync_forms(&mut node, &mut extras, &[env_pair("a1", "DEV1")]);
+            assert!(extras.is_empty());
+            assert_eq!(node.vault_password, "pw");
+            // The same environment name in another account is another section.
+            agent_rem_sync_forms(&mut node, &mut extras, &[env_pair("a1", "DEV1"), env_pair("a2", "DEV1")]);
+            assert_eq!(extras.len(), 1);
+            assert_eq!(extras[0].env_profile_id, "a2");
+        }
+
+        #[test]
+        fn the_untouched_first_form_is_adopted_by_the_first_environment_chosen() {
+            let mut node = AgentRemNodeForm::new();
+            node.vault_password = "typed-before-choosing".to_string();
+            let mut extras = Vec::new();
+            agent_rem_sync_forms(&mut node, &mut extras, &[env_pair("a1", "DEV1")]);
+            assert_eq!(node.env_name, "DEV1");
+            assert_eq!(node.vault_password, "typed-before-choosing");
+            // No hosts: nothing is left claiming an environment.
+            agent_rem_sync_forms(&mut node, &mut extras, &[]);
+            assert!(node.env_profile_id.is_empty() && extras.is_empty());
+        }
+
+        #[test]
+        fn several_hosts_in_one_environment_are_one_section() {
+            let mut node = AgentRemNodeForm::new();
+            let mut extras = Vec::new();
+            let envs = [env_pair("a1", "DEV1"), env_pair("a1", "DEV2"), env_pair("a1", "DEV3")];
+            agent_rem_sync_forms(&mut node, &mut extras, &envs);
+            assert_eq!(extras.len(), 2);
+            agent_rem_sync_forms(&mut node, &mut extras, &envs);
+            assert_eq!(extras.len(), 2, "syncing again changes nothing");
+        }
+
+        fn member(id: &str, state: &str, app: &str) -> GroupMember {
+            GroupMember {
+                id: id.to_string(),
+                name: format!("{app}-{id}"),
+                dns: Some(format!("ip-{id}.ec2.internal")),
+                state: state.to_string(),
+                app: app.to_string(),
+            }
+        }
+
+        fn whole_group(app: &str) -> NodeTargets {
+            NodeTargets {
+                groups: vec![app.to_string()],
+                whole: vec![app.to_string()],
+                ..Default::default()
+            }
+        }
+
+        #[test]
+        fn a_group_with_stopped_hosts_is_limited_to_the_running_ones_and_names_the_rest() {
+            let mut t = whole_group("cassandra");
+            let members = [
+                member("a", "running", "cassandra"),
+                member("b", "stopped", "cassandra"),
+                member("c", "running", "cassandra"),
+                member("d", "running", "kafka"),
+            ];
+            let skipped = exclude_stopped_hosts(&mut t, &members).unwrap();
+            assert_eq!(skipped.len(), 1);
+            assert_eq!(skipped[0].id, "b");
+            assert_eq!(t.limit, vec!["ip-a.ec2.internal", "ip-c.ec2.internal"]);
+            assert!(!t.limit.iter().any(|l| l.contains("ip-b")), "a stopped host is never in the limit");
+        }
+
+        #[test]
+        fn a_group_that_is_all_running_keeps_running_unlimited() {
+            let mut t = whole_group("cassandra");
+            let members = [member("a", "running", "cassandra"), member("b", "running", "cassandra")];
+            assert!(exclude_stopped_hosts(&mut t, &members).unwrap().is_empty());
+            assert!(t.limit.is_empty(), "no limit: ansible runs the whole group as before");
+        }
+
+        #[test]
+        fn pending_and_stopping_hosts_are_not_attempted_either() {
+            let mut t = whole_group("cassandra");
+            let members = [
+                member("a", "running", "cassandra"),
+                member("b", "pending", "cassandra"),
+                member("c", "stopping", "cassandra"),
+            ];
+            let skipped = exclude_stopped_hosts(&mut t, &members).unwrap();
+            assert_eq!(skipped.len(), 2);
+            assert_eq!(t.limit, vec!["ip-a.ec2.internal"]);
+        }
+
+        #[test]
+        fn a_group_with_nothing_running_is_refused() {
+            let mut t = whole_group("cassandra");
+            let members = [member("a", "stopped", "cassandra")];
+            assert!(exclude_stopped_hosts(&mut t, &members).is_err());
+        }
+
+        #[test]
+        fn limiting_one_group_keeps_the_other_groups_and_named_hosts_covered() {
+            let mut t = NodeTargets {
+                groups: vec!["cassandra".into(), "kafka".into()],
+                whole: vec!["cassandra".into(), "kafka".into()],
+                limit: vec!["ip-named.ec2.internal".into(), "cassandra".into(), "kafka".into()],
+                hosts: 1,
+                ..Default::default()
+            };
+            let members = [
+                member("a", "running", "cassandra"),
+                member("b", "stopped", "cassandra"),
+                member("k", "running", "kafka"),
+            ];
+            exclude_stopped_hosts(&mut t, &members).unwrap();
+            assert!(t.limit.contains(&"ip-named.ec2.internal".to_string()));
+            assert!(t.limit.contains(&"ip-a.ec2.internal".to_string()));
+            assert!(t.limit.contains(&"kafka".to_string()), "the untouched group stays whole");
+            assert!(!t.limit.contains(&"cassandra".to_string()), "the limited group is no longer whole");
+        }
+
+        #[test]
+        fn each_environments_report_rows_have_their_own_keys() {
+            assert_eq!(agent_rem_row_key(AGENT_REM_NODE_KEY, ""), AGENT_REM_NODE_KEY);
+            let a = agent_rem_row_key(AGENT_REM_NODE_KEY, "dev1");
+            let b = agent_rem_row_key(AGENT_REM_NODE_KEY, "DEV2");
+            assert_ne!(a, b);
+            assert_eq!(a, "ansible:node_exporter@DEV1");
+            let mut rows = vec![AgentRemResult {
+                instance_id: a.clone(),
+                label: "queued".into(),
+                state: AgentRemState::Running("Queued".into()),
+            }];
+            agent_rem_upsert_result(
+                &mut rows,
+                AgentRemResult {
+                    instance_id: a,
+                    label: "started".into(),
+                    state: AgentRemState::Running("Logging in".into()),
+                },
+            );
+            assert_eq!(rows.len(), 1, "a queued row is updated, not duplicated");
+            assert_eq!(rows[0].label, "started");
+        }
+
+        #[test]
+        fn the_queued_environments_start_from_the_poll_not_from_a_finished_run() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let poll = method_body(src, "fn poll_agent_rem_node_run(");
+            assert!(poll.contains("self.start_next_queued_node_run("));
+            let next = method_body(src, "fn start_next_queued_node_run(");
+            assert!(next.contains("self.pending_script_runs.is_empty()"), "one Scripts run at a time");
+        }
+
+        #[test]
+        fn the_days_box_takes_whole_days_in_range_only() {
+            assert_eq!(parse_alert_days(" 7 "), Some(7));
+            for bad in ["", "0", "-3", "1.5", "abc", "366"] {
+                assert_eq!(parse_alert_days(bad), None, "{bad}");
+            }
+            assert_eq!(parse_alert_days("365"), Some(365));
+            assert_eq!(alert_window_label(7 * 1440), "Last 7 days");
+            assert_eq!(alert_window_label(60), "Last 1 hour");
+        }
+
+        #[test]
+        fn the_alert_filter_needs_every_word_in_any_field_ignoring_case() {
+            let mut a = alerts::Alert::default();
+            a.message = "[EC2]: dev1-Cassandra-Missing-Node-Exporter-Info".into();
+            a.environment = "DEV1".into();
+            a.tags = vec!["App: cassandra".into()];
+            assert!(alert_matches_filter(&a, ""));
+            assert!(alert_matches_filter(&a, "node-exporter dev1"));
+            assert!(alert_matches_filter(&a, "CASSANDRA"));
+            assert!(!alert_matches_filter(&a, "dev1 kafka"));
+        }
+
+        #[test]
+        fn a_long_lookback_may_walk_deeper_than_the_ten_second_refresh() {
+            assert!(alerts::max_pages_for(7 * 1440) > alerts::max_pages_for(1440));
+        }
 
         // ---- node-exporter watcher (Task 6) ----
 
