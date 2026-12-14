@@ -29,16 +29,11 @@ use std::time::Duration;
 /// The playbook that installs node exporter and its collectors.
 pub const NODE_EXPORTER_PLAYBOOK: &str = "deploy_node_exporter.yaml";
 
-/// The playbook that installs filebeat. Unlike node exporter it has no `host`
-/// variable: its `hosts:` is a fixed list of every application group, so the
-/// run is aimed with `--limit` alone. That makes the limit mandatory: without
-/// one it would deploy to the whole fleet.
+/// The playbook that installs filebeat. Its `hosts:` is
+/// `{{ host | default('<every application group>') }}`, so like node exporter
+/// it is aimed with `-e host=<group>`. (Older checkouts had the fixed list
+/// only, which is one reason every run pulls the playbooks first.)
 pub const FILEBEAT_PLAYBOOK: &str = "deploy_filebeat_no_tls.yaml";
-
-/// Whether a playbook is aimed with `-e host=<ApplicationName>`.
-pub fn takes_host_var(playbook: &str) -> bool {
-    playbook != FILEBEAT_PLAYBOOK
-}
 
 /// The login on the **target** instances (`ansible-playbook -u`), as in the
 /// repo's runbooks. Not the person's login on the bastion.
@@ -90,6 +85,9 @@ pub struct DeployRequest {
     pub limit: Vec<String>,
     /// `--check --diff`: report what would change, change nothing.
     pub check: bool,
+    /// Switch the checkout to `master` before pulling. Off: pull whatever
+    /// branch the checkout is on.
+    pub switch_to_master: bool,
 }
 
 fn plain(s: &str, extra: &[char]) -> bool {
@@ -242,20 +240,18 @@ fn run_line(req: &DeployRequest, nonce: &str, last: bool) -> Result<String, Stri
             "INV='{inv}'; [ -f \"$INV\" ] || {{ echo \"inventory not found: $INV\"; false; }}"
         )
     };
-    let host_var = takes_host_var(&req.playbook);
+    let git = git_update(req.switch_to_master);
     let mut cmd = format!(
         "ansible-playbook {} -i \"$INV\" -u {TARGET_SSH_USER} \
          --private-key={key}",
         req.playbook,
     );
-    if host_var {
-        cmd.push_str(&format!(" -e host={}", req.groups.join(",")));
-    }
-    // Only node exporter is known to take its hosts from `-e host=` alone.
+    cmd.push_str(&format!(" -e host={}", req.groups.join(",")));
+    // Node exporter and filebeat take their hosts from `-e host=` alone.
     // Any other playbook might have a fixed host list, where no limit would
     // mean every host in it, so those are always limited: the named hosts,
     // or failing that the groups.
-    let limit: &Vec<String> = if req.limit.is_empty() && req.playbook != NODE_EXPORTER_PLAYBOOK {
+    let limit: &Vec<String> = if req.limit.is_empty() && req.playbook != NODE_EXPORTER_PLAYBOOK && req.playbook != FILEBEAT_PLAYBOOK {
         &req.groups
     } else {
         &req.limit
@@ -275,11 +271,30 @@ fn run_line(req: &DeployRequest, nonce: &str, last: bool) -> Result<String, Stri
     // to whatever is reading the terminal, which could be a host-key prompt.
     Ok(format!(
         "m=START; echo \"{START_MARKER_PREFIX_TEMPLATE}{nonce}\"; \
-         cd {dir} && {{ {inventory_part}; }} && {cmd}; rc=$?; {cleanup}; \
+         cd {dir} && {git} && {{ {inventory_part}; }} && {cmd}; rc=$?; {cleanup}; \
          m=DONE; echo \"{DONE_MARKER_TEMPLATE}{nonce}_RC=${{rc}}\"",
         START_MARKER_PREFIX_TEMPLATE = "__ANSIBLE_DEPLOY_${m}_",
         DONE_MARKER_TEMPLATE = "__ANSIBLE_DEPLOY_${m}_",
     ))
+}
+
+/// Every run starts from a fresh checkout of the playbooks: a fast-forward
+/// pull only, so local edits are never discarded and a checkout that cannot
+/// be brought up to date stops the run instead of deploying stale playbooks.
+/// With `switch_to_master` the checkout is first moved to `master`, which git
+/// refuses if local changes would be overwritten; the changes are then
+/// stashed (recoverable with `git stash pop`) and the switch retried, and only
+/// a second failure stops the run.
+fn git_update(switch_to_master: bool) -> String {
+    let switch = if switch_to_master {
+        "{ git checkout master || { echo \"git checkout master failed: stashing local changes and retrying (git stash pop restores them)\"; \
+         git stash && git checkout master; } || { echo \"git checkout master failed even after a stash: not running playbooks from another branch\"; false; }; } && "
+    } else {
+        ""
+    };
+    format!(
+        "{switch}{{ git pull --ff-only || {{ echo \"git pull failed: not running playbooks from a stale checkout\"; false; }}; }}"
+    )
 }
 
 /// The base64 form of the password, for redacting it from anything logged.
@@ -532,6 +547,28 @@ pub fn deploy_verdict(text: &str, nonce: &str) -> DeployVerdict {
 mod tests {
     use super::*;
 
+    /// Every run pulls the playbooks first, before the inventory lookup, and
+    /// a pull that cannot fast-forward stops the run.
+    #[test]
+    fn every_run_pulls_the_playbooks_first_and_stops_if_it_cannot() {
+        let line = run_line(&req(), "abc", true).unwrap();
+        let cd = line.find("cd ").unwrap();
+        let pull = line.find("git pull --ff-only").expect("a pull");
+        let play = line.find("ansible-playbook").unwrap();
+        assert!(cd < pull && pull < play);
+        assert!(line.contains("git pull --ff-only || {"));
+        assert!(line.contains("git checkout master"), "switch is on in req()");
+        let pull_pos = line.find("git pull --ff-only").unwrap();
+        assert!(line.find("git checkout master").unwrap() < pull_pos, "switch before pull");
+        assert!(line.contains("git stash && git checkout master"), "a failed switch stashes and retries");
+        let mut stay = req();
+        stay.switch_to_master = false;
+        let line = run_line(&stay, "abc", true).unwrap();
+        assert!(!line.contains("git checkout") && !line.contains("git stash"), "unticked stays on the current branch");
+        assert!(line.contains("git pull --ff-only"));
+        assert!(line.contains("&& { INV="), "the lookup still follows the pull");
+    }
+
     #[test]
     fn a_run_where_no_hosts_matched_is_a_failure_that_says_so() {
         let text = "__ANSIBLE_DEPLOY_START_n1\nPLAY [x] ***\nskipping: no hosts matched\n\nPLAY RECAP ***\n\n__ANSIBLE_DEPLOY_DONE_n1_RC=0\n";
@@ -553,6 +590,7 @@ mod tests {
             groups: vec!["cassandra".to_string()],
             limit: vec!["ip-10-255-211-39.ec2.internal".to_string(), "ip-10-255-214-88.ec2.internal".to_string()],
             check: true,
+            switch_to_master: true,
         }
     }
 
@@ -697,18 +735,17 @@ mod tests {
     }
 
     #[test]
-    fn filebeat_is_aimed_by_the_limit_alone_and_is_never_unlimited() {
+    fn filebeat_is_aimed_by_its_host_variable_like_node_exporter() {
         let mut r = req();
         r.playbook = FILEBEAT_PLAYBOOK.to_string();
-        let run = &steps(&r, "abc").unwrap()[3];
-        assert!(run.contains("ansible-playbook deploy_filebeat_no_tls.yaml"));
-        assert!(!run.contains("-e host="), "that playbook has a fixed host list");
-        assert!(run.contains("--limit \"ip-10-255-211-39.ec2.internal,ip-10-255-214-88.ec2.internal\""));
-        // No hosts named: the groups become the limit, never no limit.
         r.limit.clear();
         let run = &steps(&r, "abc").unwrap()[3];
-        assert!(run.contains("--limit \"cassandra\""), "{run}");
-        assert!(takes_host_var(NODE_EXPORTER_PLAYBOOK) && !takes_host_var(FILEBEAT_PLAYBOOK));
+        assert!(run.contains("ansible-playbook deploy_filebeat_no_tls.yaml"));
+        assert!(run.contains("-e host=cassandra"), "{run}");
+        assert!(!run.contains("--limit"), "a whole running group needs no limit");
+        r.limit = vec!["ip-10-255-211-39.ec2.internal".to_string()];
+        let run = &steps(&r, "abc").unwrap()[3];
+        assert!(run.contains("-e host=cassandra") && run.contains("--limit \"ip-10-255-211-39.ec2.internal\""));
     }
 
     #[test]
@@ -858,6 +895,11 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The test directory is not a checkout, so a stand-in git answers the
+        // pull every run starts with.
+        let git = bin.join("git");
+        std::fs::write(&git, "#!/bin/bash\n[ \"$1 $2\" = 'pull --ff-only' ] || [ \"$1 $2\" = 'checkout master' ] || exit 2\n").unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let run = |env: &str| -> String {
             let mut r = req();

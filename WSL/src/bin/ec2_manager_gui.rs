@@ -2769,41 +2769,6 @@ mod gui {
         }
     }
 
-    /// The `--limit` for one playbook. Node exporter takes its group from
-    /// `-e host=`, so a whole group stays a group (or the running members when
-    /// stopped hosts were left out). Filebeat has no `host` variable: its
-    /// `hosts:` is a fixed list of application groups, and a limit that names
-    /// a group outside that list intersects to nothing ("no hosts matched").
-    /// So for it every whole group is replaced by its running members' DNS
-    /// names, which match whichever listed group holds them.
-    fn limit_for_playbook(
-        playbook: &str,
-        t: &NodeTargets,
-        members: &[GroupMember],
-    ) -> Vec<String> {
-        if ec2_manager::ansible_deploy::takes_host_var(playbook) || t.whole.is_empty() {
-            return t.limit.clone();
-        }
-        let is_group = |l: &str| t.whole.iter().any(|w| w.trim().eq_ignore_ascii_case(l.trim()));
-        let mut out: Vec<String> = t.limit.iter().filter(|l| !is_group(l)).cloned().collect();
-        let mut live: Vec<&GroupMember> = members
-            .iter()
-            .filter(|m| {
-                m.state.trim().eq_ignore_ascii_case("running")
-                    && t.whole.iter().any(|w| m.app.trim().eq_ignore_ascii_case(w.trim()))
-            })
-            .collect();
-        live.sort_by(|a, b| a.id.cmp(&b.id));
-        for m in live {
-            if let Some(d) = m.dns.as_deref().map(|d| d.trim().trim_end_matches('.')).filter(|d| !d.is_empty()) {
-                if !out.iter().any(|o| o == d) {
-                    out.push(d.to_string());
-                }
-            }
-        }
-        out
-    }
-
     /// What one environment's Ansible section works out each frame.
     struct AgentRemNodeView {
         /// Group members left out because they are not running.
@@ -3010,6 +2975,7 @@ mod gui {
             groups: targets.groups.clone(),
             limit: targets.limit.clone(),
             check: false,
+            switch_to_master: true,
         };
         request.validate()?;
         Ok(NeBatchPlan {
@@ -3161,6 +3127,9 @@ mod gui {
         /// Agents: run the host script with `--dry-run`. Node exporter: run
         /// the playbook with `--check --diff`. Either way nothing changes.
         dry_run: bool,
+        /// Ansible: switch the bastion's checkout to `master` before pulling.
+        /// Unticked, it pulls whichever branch the checkout is on.
+        switch_to_master: bool,
         /// The separate tick a real run needs. It stays ticked while the run
         /// is in progress, so the dialog shows what is running, and is spent
         /// when the run finishes.
@@ -3188,6 +3157,7 @@ mod gui {
                 node: AgentRemNodeForm::new(),
                 extra_nodes: Vec::new(),
                 dry_run: false,
+                switch_to_master: true,
                 confirm: false,
                 was_busy: false,
                 run_id: 0,
@@ -10382,39 +10352,36 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         let center = egui::pos2(x_center.x - title_h / 2.0 - size.x / 2.0 - 4.0, x_center.y);
         let rect = egui::Rect::from_center_size(center, size);
         let area_id = egui::Id::new(("minimize_button", win_layer.id));
-        let area_layer = egui::LayerId::new(egui::Order::Foreground, area_id);
+        let area_layer = egui::LayerId::new(egui::Order::Middle, area_id);
+        // A sublayer sits directly above its window and moves with it, so a
+        // window in front hides this button instead of it showing through.
+        ctx.memory_mut(|m| m.areas_mut().set_sublayer(win_layer, area_layer));
         match ctx.layer_id_at(center) {
             Some(l) if l == win_layer || l == area_layer => {}
             _ => return false,
         }
         egui::Area::new(area_id)
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Middle)
             .fixed_pos(rect.min)
             .interactable(true)
             .show(&ctx, |ui| {
                 let (r, resp) = ui.allocate_exact_size(size, egui::Sense::click());
-                let hovered = resp.hovered();
                 let v = ui.style().interact(&resp);
-                // Hover has to be unmistakable: a filled square behind the
-                // minus, a heavier stroke, and the hand cursor. A colour
-                // change on a thin line alone is easy to miss.
-                if hovered {
-                    let fill = if resp.is_pointer_button_down_on() {
-                        egui::Color32::from_rgb(40, 110, 200)
-                    } else {
-                        egui::Color32::from_rgb(60, 140, 235)
-                    };
-                    ui.painter().rect_filled(r.expand(3.0), 4.0, fill);
-                }
+                // Hover is shown by weight: the minus (and the window's own X
+                // beside it) go bold, with no filled box.
                 let line = r.shrink(2.0);
-                let stroke = if hovered {
-                    egui::Stroke::new(2.5, egui::Color32::WHITE)
-                } else {
-                    v.fg_stroke
-                };
-                ui.painter().line_segment([line.left_center(), line.right_center()], stroke);
-                if hovered {
+                let mut stroke = v.fg_stroke;
+                if resp.hovered() {
+                    stroke.width = 2.5;
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                ui.painter().line_segment([line.left_center(), line.right_center()], stroke);
+                let x_rect = egui::Rect::from_center_size(x_center, size);
+                if ui.ctx().pointer_hover_pos().is_some_and(|p| x_rect.contains(p)) {
+                    let xs = x_rect.shrink(4.0);
+                    let bold = egui::Stroke::new(2.5, ui.visuals().widgets.hovered.fg_stroke.color);
+                    ui.painter().line_segment([xs.left_top(), xs.right_bottom()], bold);
+                    ui.painter().line_segment([xs.right_top(), xs.left_bottom()], bold);
                 }
                 resp.on_hover_text("Minimize").clicked()
             })
@@ -31041,9 +31008,8 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     };
                     let mut targets = targets;
                     let mut skipped: Vec<SkippedHost> = Vec::new();
-                    let mut members: Vec<GroupMember> = Vec::new();
                     if let Ok(t) = targets.as_mut() {
-                        members = self
+                        let members: Vec<GroupMember> = self
                             .profile_inventory_cache
                             .get(&form.env_profile_id)
                             .map(|(inv, _)| {
@@ -31098,7 +31064,6 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                 playbooks
                                     .into_iter()
                                     .map(|playbook| {
-                                        let limit = limit_for_playbook(&playbook, t, &members);
                                         let req = ec2_manager::ansible_deploy::DeployRequest {
                                             playbook,
                                             login_user: form.login_user.trim().to_string(),
@@ -31108,8 +31073,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                             key_path: form.key_path.trim().to_string(),
                                             vault_password: form.vault_password.clone(),
                                             groups: t.groups.clone(),
-                                            limit,
+                                            limit: t.limit.clone(),
                                             check: dlg.dry_run,
+                                            switch_to_master: dlg.switch_to_master,
                                         };
                                         req.validate().map(|_| req)
                                     })
@@ -31591,6 +31557,13 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                      --dry-run; ansible runs --check --diff)"
                                 },
                             );
+                            if dlg.ansible_only || dlg.node.enabled || dlg.node.filebeat {
+                                ui.checkbox(
+                                    &mut dlg.switch_to_master,
+                                    "Switch to the master branch before pulling (unticked: \
+                                     pull the branch the checkout is on)",
+                                );
+                            }
                             if !dlg.dry_run {
                                 ui.checkbox(&mut dlg.confirm, confirm_text.as_str());
                             }
@@ -86662,21 +86635,6 @@ fed_expire = 4000000000
             assert_eq!(skipped[0].id, "b");
             assert_eq!(t.limit, vec!["ip-a.ec2.internal", "ip-c.ec2.internal"]);
             assert!(!t.limit.iter().any(|l| l.contains("ip-b")), "a stopped host is never in the limit");
-        }
-
-        #[test]
-        fn filebeat_is_limited_by_host_name_never_by_a_group_its_playbook_does_not_list() {
-            let t = whole_group("cassandra_001_new");
-            let members = [
-                member("a", "running", "cassandra_001_new"),
-                member("b", "running", "cassandra_001_new"),
-                member("k", "running", "kafka"),
-            ];
-            let fb = limit_for_playbook(ec2_manager::ansible_deploy::FILEBEAT_PLAYBOOK, &t, &members);
-            assert_eq!(fb, vec!["ip-a.ec2.internal", "ip-b.ec2.internal"]);
-            // Node exporter keeps its group: no limit at all.
-            let ne = limit_for_playbook(ec2_manager::ansible_deploy::NODE_EXPORTER_PLAYBOOK, &t, &members);
-            assert!(ne.is_empty());
         }
 
         #[test]
