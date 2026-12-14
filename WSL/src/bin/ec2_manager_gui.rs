@@ -4695,6 +4695,36 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         filter: String,
         /// The "days back" box, as typed.
         days_text: String,
+        /// Which states are shown: unacknowledged, acknowledged, closed.
+        states: AlertStates,
+    }
+
+    /// Which alert states the Alerts window shows. All on is "everything".
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    struct AlertStates {
+        unacknowledged: bool,
+        acknowledged: bool,
+        closed: bool,
+    }
+
+    impl Default for AlertStates {
+        fn default() -> Self {
+            Self { unacknowledged: true, acknowledged: true, closed: true }
+        }
+    }
+
+    /// Is this alert's state ticked? Closed outranks everything (a closed
+    /// alert is finished whether or not somebody acknowledged it first); an
+    /// open alert is acknowledged when `alert_acknowledged` says so (the flag
+    /// or the `acked` status), and unacknowledged otherwise.
+    fn alert_state_shown(a: &alerts::Alert, s: AlertStates) -> bool {
+        if !alerts::is_open(a) {
+            s.closed
+        } else if ec2_manager::disk_grow::alert_acknowledged(a) {
+            s.acknowledged
+        } else {
+            s.unacknowledged
+        }
     }
 
     /// The most days back the Alerts window will look.
@@ -4755,6 +4785,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 ack_summary: None,
                 filter: String::new(),
                 days_text: String::new(),
+                states: AlertStates::default(),
             }
         }
     }
@@ -26434,7 +26465,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             // mutably for logging without fighting the window borrow.
             // `ack_all_running` lives on `self`, not `AlertsWindow` (see its
             // doc comment), so it's copied out here alongside the rest.
-            let (mut window_min, mut auto_refresh, ack_all_running, mut filter_text, mut days_text) = {
+            let (mut window_min, mut auto_refresh, ack_all_running, mut filter_text, mut days_text, mut states) = {
                 let win = self.alerts_window.as_ref().expect("checked above");
                 (
                     win.window_min,
@@ -26442,6 +26473,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     self.ack_all_running,
                     win.filter.clone(),
                     win.days_text.clone(),
+                    win.states,
                 )
             };
             // Alert ids whose instance has scale-in protection, copied out for
@@ -26545,10 +26577,16 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                             );
                         }
                     });
+                    ui.horizontal(|ui| {
+                        ui.label("Show:");
+                        ui.checkbox(&mut states.unacknowledged, "Unacknowledged");
+                        ui.checkbox(&mut states.acknowledged, "Acknowledged");
+                        ui.checkbox(&mut states.closed, "Closed");
+                    });
                     // Everything below works on what is shown.
                     let rows: Vec<alerts::Alert> = all_rows
                         .iter()
-                        .filter(|a| alert_matches_filter(a, &filter_text))
+                        .filter(|a| alert_state_shown(a, states) && alert_matches_filter(a, &filter_text))
                         .cloned()
                         .collect();
 
@@ -27024,6 +27062,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 win.auto_refresh = auto_refresh;
                 win.filter = filter_text;
                 win.days_text = days_text;
+                win.states = states;
                 let stale = win.auto_refresh
                     && win
                         .last_fetch
@@ -31557,7 +31596,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                      --dry-run; ansible runs --check --diff)"
                                 },
                             );
-                            if dlg.ansible_only || dlg.node.enabled || dlg.node.filebeat {
+                            if dlg.ansible_only || forms.first().is_some_and(|f| f.enabled || f.filebeat) {
                                 ui.checkbox(
                                     &mut dlg.switch_to_master,
                                     "Switch to the master branch before pulling (unticked: \
@@ -86737,6 +86776,20 @@ fed_expire = 4000000000
             a.message = "[EC2]: dev1-Cassandra-Missing-Node-Exporter-Info".into();
             a.environment = "DEV1".into();
             a.tags = vec!["App: cassandra".into()];
+            let mut st = alerts::Alert { status: "open".into(), acknowledged: false, ..a.clone() };
+            let only = |u, k, c| AlertStates { unacknowledged: u, acknowledged: k, closed: c };
+            assert!(alert_state_shown(&st, only(true, false, false)));
+            assert!(!alert_state_shown(&st, only(false, true, true)));
+            st.acknowledged = true;
+            assert!(alert_state_shown(&st, only(false, true, false)));
+            assert!(!alert_state_shown(&st, only(true, false, true)));
+            st.acknowledged = false;
+            st.status = "acked".into();
+            assert!(alert_state_shown(&st, only(false, true, false)), "acked status counts");
+            st.status = "closed".into();
+            st.acknowledged = true;
+            assert!(alert_state_shown(&st, only(false, false, true)), "closed outranks acknowledged");
+            assert!(!alert_state_shown(&st, only(true, true, false)));
             assert!(alert_matches_filter(&a, ""));
             assert!(alert_matches_filter(&a, "node-exporter dev1"));
             assert!(alert_matches_filter(&a, "CASSANDRA"));
