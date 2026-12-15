@@ -243,6 +243,9 @@ mod gui {
         network_interfaces: Vec<NetworkInterfaceInfo>,
         network_interfaces_loading: bool,
         network_interfaces_error: Option<String>,
+        /// The AMI's name; `None` until its own lookup answers. Text rather
+        /// than a `Result` because a failed or empty lookup is shown as words.
+        ami_name: Option<String>,
     }
 
     /// One target group's Details tab state.
@@ -951,6 +954,13 @@ mod gui {
         NetworkInterfaceResult {
             instance_id: String,
             interfaces: std::result::Result<Vec<NetworkInterfaceInfo>, String>,
+        },
+        /// The AMI's name for the Details tab. Its own event and call:
+        /// `ec2:DescribeImages` is a separate permission, and a refusal must
+        /// not blank anything else. `name` is display text.
+        AmiNameResult {
+            instance_id: String,
+            name: String,
         },
         /// One account's target group list landed. Separate from the health
         /// event because they are different calls needing different IAM
@@ -35497,6 +35507,11 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                             None => {}
                         }
                     }
+                    ProcEvent::AmiNameResult { instance_id, name } => {
+                        if let Some(st) = self.instance_details.get_mut(&instance_id) {
+                            st.ami_name = Some(name);
+                        }
+                    }
                     ProcEvent::NetworkInterfaceResult {
                         instance_id,
                         interfaces,
@@ -42334,8 +42349,13 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                                 &iid,
                                             );
                                             let _ = tx.send(ProcEvent::NetworkInterfaceResult {
-                                                instance_id: iid,
+                                                instance_id: iid.clone(),
                                                 interfaces,
+                                            });
+                                            let name = fetch_ami_name(&ctx.profile, &ctx.region, &iid);
+                                            let _ = tx.send(ProcEvent::AmiNameResult {
+                                                instance_id: iid,
+                                                name,
                                             });
                                         });
                                     } else {
@@ -50623,8 +50643,13 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 });
                 let interfaces = fetch_network_interfaces(&ctx.profile, &ctx.region, &iid);
                 let _ = tx.send(ProcEvent::NetworkInterfaceResult {
-                    instance_id: iid,
+                    instance_id: iid.clone(),
                     interfaces,
+                });
+                let name = fetch_ami_name(&ctx.profile, &ctx.region, &iid);
+                let _ = tx.send(ProcEvent::AmiNameResult {
+                    instance_id: iid,
+                    name,
                 });
             });
         }
@@ -50646,6 +50671,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     text.push_str(&format!("State: {}\n", instance.state));
                     text.push_str(&format!("Instance Type: {}\n", instance.instance_type.as_deref().unwrap_or("-")));
                     text.push_str(&format!("AMI ID: {}\n", instance.image_id.as_deref().unwrap_or("-")));
+                    text.push_str(&format!("AMI Name: {}\n", st.ami_name.as_deref().unwrap_or("-")));
                     text.push_str(&format!("Private IP: {}\n", instance.private_ip.as_deref().unwrap_or("-")));
                     text.push_str(&format!("Private DNS: {}\n", instance.private_dns.as_deref().unwrap_or("-")));
                     text.push_str(&format!("AZ: {}\n", instance.az.as_deref().unwrap_or("-")));
@@ -50726,6 +50752,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         row(ui, "State", &instance.state);
                         row(ui, "Instance Type", instance.instance_type.as_deref().unwrap_or("-"));
                         row(ui, "AMI ID", instance.image_id.as_deref().unwrap_or("-"));
+                        row(ui, "AMI Name", st.ami_name.as_deref().unwrap_or(
+                            if instance.image_id.is_some() { "loading..." } else { "-" }
+                        ));
                         row(ui, "Private IP", instance.private_ip.as_deref().unwrap_or("-"));
                         row(ui, "Private DNS", instance.private_dns.as_deref().unwrap_or("-"));
                         row(ui, "Availability Zone", instance.az.as_deref().unwrap_or("-"));
@@ -64260,6 +64289,43 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             return (None, Vec::new());
         };
         parse_instance_extras(&parsed)
+    }
+
+    /// The AMI's name, as display text. One `describe-instances` for the image
+    /// id and one `describe-images` for its name. An image that is gone or not
+    /// visible to this account answers with an empty list, which is reported
+    /// as such rather than as a blank, since the id is the part still known.
+    fn fetch_ami_name(profile: &str, region: &str, instance_id: &str) -> String {
+        let run = |args: &[&str]| -> Option<String> {
+            let output = aws_command().args(args).output().ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        };
+        let Some(image_id) = run(&[
+            "ec2", "describe-instances",
+            "--profile", profile,
+            "--region", region,
+            "--instance-ids", instance_id,
+            "--query", "Reservations[0].Instances[0].ImageId",
+            "--output", "text",
+        ])
+        .filter(|id| id.starts_with("ami-")) else {
+            return "-".to_string();
+        };
+        match run(&[
+            "ec2", "describe-images",
+            "--profile", profile,
+            "--region", region,
+            "--image-ids", &image_id,
+            "--query", "Images[0].Name",
+            "--output", "text",
+        ]) {
+            Some(name) if !name.is_empty() && name != "None" => name,
+            Some(_) => "(not found - image may be deregistered or private)".to_string(),
+            None => "(could not read - describe-images refused)".to_string(),
+        }
     }
 
     /// The label/value rows shown (and copied) for one interface. Rows with
