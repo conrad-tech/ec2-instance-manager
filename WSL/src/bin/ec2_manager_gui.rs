@@ -2235,6 +2235,8 @@ mod gui {
     struct TagUpdateDialog {
         profile_id: String,
         env: Option<String>,
+        /// Search box, as in Fix Missing Agent Info: id, name, DNS or application.
+        query: String,
         app: Option<String>,
         running: bool,
         stopped: bool,
@@ -10499,6 +10501,13 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
     /// It is hidden while another window is drawn over that spot, so it never
     /// floats above a window in front of this one, and for the first frame,
     /// when the window's rect is not known yet.
+    /// A window title with room kept for the floating `-` button. That button
+    /// is drawn over the title bar and reserves nothing, so a title as wide
+    /// as the window ran underneath it instead of widening the window.
+    fn title_clear_of_minimize(title: &str) -> String {
+        format!("{title}{}", "\u{00A0}".repeat(10))
+    }
+
     fn minimize_row(ui: &mut egui::Ui) -> bool {
         let ctx = ui.ctx().clone();
         let win_layer = ui.layer_id();
@@ -26296,6 +26305,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     continue;
                 }
                 let mut minimize = false;
+                let title = title_clear_of_minimize(&title);
                 egui::Window::new(title)
                     // Identity is the alert id, not the title: the title
                     // gains the message once the fetch lands.
@@ -29697,9 +29707,10 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             if !self.tag_update_enabled {
                 return;
             }
-            let (profile_id, _) = self.default_script_environment();
+            // Priming the accounts' inventories is what makes their
+            // instances findable, as for Fix Missing Agent Info.
+            let _ = self.script_environments();
             self.tag_update_dialog = Some(TagUpdateDialog {
-                profile_id,
                 running: true,
                 ..Default::default()
             });
@@ -29824,15 +29835,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 return;
             }
 
-            let accounts: Vec<(String, String)> = {
-                let mut v: Vec<(String, String)> = self
-                    .profile_inventory_cache
-                    .keys()
-                    .map(|id| (id.clone(), self.profile_display_name(id)))
-                    .collect();
-                v.sort_by(|a, b| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()));
-                v
-            };
+            let environments: Vec<ScriptEnv> = self.script_environments();
+            let env_auth: Vec<AuthStatus> =
+                environments.iter().map(|e| self.script_env_auth(&e.account_id)).collect();
             let instances: Vec<Instance> = self
                 .profile_inventory_cache
                 .get(&dlg.profile_id)
@@ -29843,7 +29848,6 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 .get(&dlg.profile_id)
                 .is_some_and(|(_, c)| c.mode == Mode::Live);
             let auth_warning = self.script_env_auth_warning(&dlg.profile_id);
-            let envs = ec2_manager::tag_update::environments(&instances);
             let apps = ec2_manager::tag_update::applications(&instances, dlg.env.as_deref());
             let keys = ec2_manager::tag_update::tag_keys(&instances);
             let scope = ec2_manager::tag_update::Scope {
@@ -29852,8 +29856,31 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 running: dlg.running,
                 stopped: dlg.stopped,
             };
-            let targets: Vec<Instance> =
-                ec2_manager::tag_update::matches(&instances, &scope).into_iter().cloned().collect();
+            let query = dlg.query.trim().to_ascii_lowercase();
+            let aimed = scope.is_aimed() || (!query.is_empty() && !dlg.profile_id.is_empty());
+            let mut targets: Vec<Instance> = if scope.is_aimed() {
+                ec2_manager::tag_update::matches(&instances, &scope).into_iter().cloned().collect()
+            } else if aimed {
+                // Only a search: the whole account, narrowed by the text below.
+                instances
+                    .iter()
+                    .filter(|i| {
+                        (dlg.running && i.state.eq_ignore_ascii_case("running"))
+                            || (dlg.stopped && i.state.eq_ignore_ascii_case("stopped"))
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if !query.is_empty() {
+                targets.retain(|i| {
+                    i.instance_id.to_ascii_lowercase().contains(&query)
+                        || i.name.as_deref().unwrap_or("").to_ascii_lowercase().contains(&query)
+                        || i.private_dns.as_deref().unwrap_or("").to_ascii_lowercase().contains(&query)
+                        || i.tags.get("ApplicationName").is_some_and(|a| a.to_ascii_lowercase().contains(&query))
+                });
+            }
             let key_ok = ec2_manager::tag_update::check_key(&dlg.key);
             let value_check = ec2_manager::tag_update::check_value(&dlg.value);
             let suggestions = if dlg.key.is_empty() {
@@ -29919,20 +29946,25 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         .show(ui, |ui| {
                     ui.add_enabled_ui(!busy, |ui| {
                         egui::Grid::new("tag_update_grid").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
-                            ui.label("Account:");
-                            let shown = accounts
+                            ui.label("Environment:");
+                            let cur_env = dlg.env.clone().unwrap_or_default();
+                            let env_label = environments
                                 .iter()
-                                .find(|(id, _)| *id == dlg.profile_id)
-                                .map(|(_, n)| n.clone())
-                                .unwrap_or_else(|| "Select...".to_string());
-                            egui::ComboBox::from_id_salt("tag_update_account")
-                                .selected_text(shown)
+                                .position(|e| e.account_id == dlg.profile_id && e.env == cur_env)
+                                .map(|i| script_env_label_with_auth(&environments[i], env_auth[i]))
+                                .unwrap_or_else(|| "Select\u{2026}".to_string());
+                            egui::ComboBox::from_id_salt("tag_update_env")
+                                .selected_text(env_label)
                                 .width(360.0)
                                 .show_ui(ui, |ui| {
-                                    for (id, name) in &accounts {
-                                        if ui.selectable_label(*id == dlg.profile_id, name).clicked() {
-                                            dlg.profile_id = id.clone();
-                                            dlg.env = None;
+                                    for (row, auth) in environments.iter().zip(env_auth.iter()) {
+                                        let selected = row.account_id == dlg.profile_id && row.env == cur_env;
+                                        if ui
+                                            .selectable_label(selected, script_env_label_with_auth(row, *auth))
+                                            .clicked()
+                                        {
+                                            dlg.profile_id = row.account_id.clone();
+                                            dlg.env = (!row.env.is_empty()).then(|| row.env.clone());
                                             dlg.app = None;
                                             dlg.key.clear();
                                             dlg.unticked.clear();
@@ -29942,25 +29974,17 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                 });
                             ui.end_row();
 
-                            ui.label("Environment:");
-                            egui::ComboBox::from_id_salt("tag_update_env")
-                                .selected_text(dlg.env.clone().unwrap_or_else(|| "Any".to_string()))
-                                .width(360.0)
-                                .show_ui(ui, |ui| {
-                                    if ui.selectable_label(dlg.env.is_none(), "Any").clicked() {
-                                        dlg.env = None;
-                                        dlg.app = None;
-                                        dlg.unticked.clear();
-                                    }
-                                    for e in &envs {
-                                        if ui.selectable_label(dlg.env.as_deref() == Some(e.as_str()), e).clicked() {
-                                            dlg.env = Some(e.clone());
-                                            dlg.app = None;
-                                            dlg.unticked.clear();
-                                            ui.close();
-                                        }
-                                    }
-                                });
+                            ui.label("Search:");
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut dlg.query)
+                                        .hint_text("instance id, name, DNS or application")
+                                        .desired_width(360.0),
+                                )
+                                .changed()
+                            {
+                                dlg.unticked.clear();
+                            }
                             ui.end_row();
 
                             ui.label("Application name:");
@@ -30028,8 +30052,8 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     });
 
                     ui.add_space(4.0);
-                    if !scope.is_aimed() {
-                        ui.label("Pick an environment and/or an application name.");
+                    if !aimed {
+                        ui.label("Pick an environment, then narrow it with an application name or the search box.");
                     } else if targets.is_empty() {
                         note_label(ui, amber, "No instance matches (check the Running / Stopped boxes).");
                     } else {
@@ -30065,7 +30089,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                             });
                         });
                     }
-                    if scope.is_aimed() && !live {
+                    if aimed && !live {
                         note_label(ui, red, "Live mode only: this profile is Sim.");
                     }
                     if let Some(warn) = &auth_warning {
