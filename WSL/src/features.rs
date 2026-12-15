@@ -2220,7 +2220,7 @@ impl Features {
     /// Whether Scripts -> Update Tag is offered to `user`: enabled AND named
     /// (`"*"` does not count).
     pub fn tag_update_enabled_for(&self, user: &str) -> bool {
-        self.tag_update.enabled && names_user(&self.tag_update.allowed_users, user)
+        self.tag_update.enabled && user_in_list(&self.tag_update.allowed_users, user)
     }
 
     /// Whether `user` is named on `duplicate_uuid.allowed_users`, enabled or
@@ -2640,7 +2640,7 @@ mod tests {
     // ---- tag_update -------------------------------------------------
 
     #[test]
-    fn tag_update_needs_the_flag_and_a_name_and_ignores_the_wildcard() {
+    fn tag_update_needs_the_flag_and_a_name_or_the_wildcard() {
         let on: Features = serde_json::from_str(
             r#"{"tag_update":{"enabled":true,"allowed_users":["bconrad"]}}"#,
         )
@@ -2650,7 +2650,8 @@ mod tests {
         assert!(!on.tag_update_enabled_for(""));
         let star: Features =
             serde_json::from_str(r#"{"tag_update":{"enabled":true,"allowed_users":["*"]}}"#).unwrap();
-        assert!(!star.tag_update_enabled_for("anyone"));
+        assert!(star.tag_update_enabled_for("anyone"));
+        assert!(!star.tag_update_enabled_for(""), "an unknown user is still refused");
         let off: Features = serde_json::from_str(
             r#"{"tag_update":{"enabled":false,"allowed_users":["bconrad"]}}"#,
         )

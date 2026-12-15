@@ -308,7 +308,7 @@
       "*"
     ]
   },
-  "_tag_update_comment": "Scripts -> Update Tag: set one EC2 tag to a new value on the running and/or stopped instances of a chosen environment and ApplicationName. ApplicationName and MMODAL_ENV drive inventories, alerts and the watchers, so BOTH keys are required: set enabled to true AND name the OS username in allowed_users ([\"*\"] is NOT honoured, [] = nobody). Shipped closed. Live mode only.",
+  "_tag_update_comment": "Scripts -> Update Tag: set one EC2 tag to a new value on the running and/or stopped instances of a chosen environment and ApplicationName. ApplicationName and MMODAL_ENV drive inventories, alerts and the watchers, so BOTH keys are required: set enabled to true AND list the OS username in allowed_users ([\"*\"] = everyone, [] = nobody). Shipped closed. Live mode only.",
   "tag_update": {
     "enabled": false,
     "allowed_users": []
