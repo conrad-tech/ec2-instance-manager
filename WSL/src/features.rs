@@ -120,6 +120,7 @@ pub struct Features {
     pub instance_power: InstancePowerFeature,
     /// Scripts -> Fix Duplicate UUID: who may run it.
     pub duplicate_uuid: DuplicateUuidFeature,
+    pub tag_update: TagUpdateFeature,
     /// Add/Update alert dialog and its poll thread: who may use it.
     pub custom_alerts: CustomAlertsFeature,
     /// Scripts -> Cassandra Cert: who may see it, and its tunables.
@@ -533,6 +534,21 @@ impl DuplicateUuidFeature {
     pub fn is_listed_user(&self, user: &str) -> bool {
         user_in_list(&self.allowed_users, user)
     }
+}
+
+/// The `tag_update` section of `assets/features.json`.
+///
+/// Gates **Scripts -> Update Tag**, which writes an EC2 tag on every instance
+/// it is aimed at. `ApplicationName` and `MMODAL_ENV` drive inventories, alerts
+/// and the watchers, so both keys are required (`enabled` and a named user);
+/// `"*"` is **not** honoured. Ships closed.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct TagUpdateFeature {
+    /// Master switch. Shipped false.
+    pub enabled: bool,
+    /// OS usernames who may use it. Shipped empty.
+    pub allowed_users: Vec<String>,
 }
 
 /// The `custom_alerts` section of `assets/features.json`.
@@ -2009,6 +2025,7 @@ impl Default for Features {
             instance_power: InstancePowerFeature::default(),
             // Derived Default: off, nobody named. Both keys are required.
             duplicate_uuid: DuplicateUuidFeature::default(),
+            tag_update: TagUpdateFeature::default(),
             // Derived Default: off, nobody allowed. Both are required by the
             // gate, so a features.json nobody can parse hands out no watcher
             // that acknowledges pages.
@@ -2198,6 +2215,12 @@ impl Features {
     /// AND named (`"*"` does not count).
     pub fn duplicate_uuid_enabled_for(&self, user: &str) -> bool {
         self.duplicate_uuid.enabled && self.duplicate_uuid.is_listed_user(user)
+    }
+
+    /// Whether Scripts -> Update Tag is offered to `user`: enabled AND named
+    /// (`"*"` does not count).
+    pub fn tag_update_enabled_for(&self, user: &str) -> bool {
+        self.tag_update.enabled && names_user(&self.tag_update.allowed_users, user)
     }
 
     /// Whether `user` is named on `duplicate_uuid.allowed_users`, enabled or
@@ -2612,6 +2635,28 @@ mod tests {
             "assets/features.json must ship instance_power switched off with \
              an empty allowed_users"
         );
+    }
+
+    // ---- tag_update -------------------------------------------------
+
+    #[test]
+    fn tag_update_needs_the_flag_and_a_name_and_ignores_the_wildcard() {
+        let on: Features = serde_json::from_str(
+            r#"{"tag_update":{"enabled":true,"allowed_users":["bconrad"]}}"#,
+        )
+        .unwrap();
+        assert!(on.tag_update_enabled_for("BConrad"));
+        assert!(!on.tag_update_enabled_for("other"));
+        assert!(!on.tag_update_enabled_for(""));
+        let star: Features =
+            serde_json::from_str(r#"{"tag_update":{"enabled":true,"allowed_users":["*"]}}"#).unwrap();
+        assert!(!star.tag_update_enabled_for("anyone"));
+        let off: Features = serde_json::from_str(
+            r#"{"tag_update":{"enabled":false,"allowed_users":["bconrad"]}}"#,
+        )
+        .unwrap();
+        assert!(!off.tag_update_enabled_for("bconrad"));
+        assert!(!Features::default().tag_update_enabled_for("bconrad"));
     }
 
     // ---- duplicate_uuid ---------------------------------------------

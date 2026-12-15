@@ -2210,6 +2210,132 @@ mod gui {
             && checked_ids.as_ref().is_some_and(|c| sorted(c) == sorted(current_ids))
     }
 
+    /// One instance in the Update Tag report.
+    #[derive(Clone, Debug, PartialEq)]
+    struct TagUpdateRow {
+        env: String,
+        id: String,
+        name: String,
+        before: Option<String>,
+        /// The value written; `None` until the write has answered.
+        after: Option<String>,
+        /// `None` = not answered yet.
+        result: Option<std::result::Result<(), String>>,
+    }
+
+    enum TagUpdateEvent {
+        Done {
+            generation: u64,
+            results: Vec<(String, std::result::Result<(), String>)>,
+        },
+    }
+
+    /// Modal state for "Scripts -> Update Tag".
+    #[derive(Default)]
+    struct TagUpdateDialog {
+        profile_id: String,
+        env: Option<String>,
+        app: Option<String>,
+        running: bool,
+        stopped: bool,
+        key: String,
+        value: String,
+        /// Targets the user switched off in the list.
+        unticked: std::collections::HashSet<String>,
+        tick: bool,
+        /// What `tick` was given for; any change drops the tick.
+        tick_sig: String,
+        generation: u64,
+        rx: Option<mpsc::Receiver<TagUpdateEvent>>,
+        /// The run in flight or last finished: key, rows.
+        report_key: String,
+        report: Vec<TagUpdateRow>,
+        error: Option<String>,
+    }
+
+    /// Instances per `create-tags` call.
+    const TAG_UPDATE_CHUNK: usize = 50;
+
+    /// The report as text: grouped by environment, one line per instance with
+    /// its value before and after. Used on screen, in the log and for Copy.
+    fn tag_update_report_lines(key: &str, rows: &[TagUpdateRow]) -> Vec<String> {
+        let mut envs: Vec<&str> = rows.iter().map(|r| r.env.as_str()).collect();
+        envs.sort_by_key(|e| e.to_ascii_lowercase());
+        envs.dedup();
+        let show = |v: &Option<String>| match v {
+            Some(v) => format!("\"{v}\""),
+            None => "(none)".to_string(),
+        };
+        let mut out = Vec::new();
+        for env in envs {
+            let group: Vec<&TagUpdateRow> = rows.iter().filter(|r| r.env == env).collect();
+            out.push(format!("Environment {env}: {} instance(s)", group.len()));
+            for r in group {
+                let (after, status) = match &r.result {
+                    None => (show(&r.before), "not run".to_string()),
+                    Some(Ok(())) => (show(&r.after), "OK".to_string()),
+                    Some(Err(e)) => (show(&r.before), format!("FAILED: {e}")),
+                };
+                let name = if r.name.is_empty() { String::new() } else { format!(" ({})", r.name) };
+                out.push(format!(
+                    "  {}{name}: {key} before {} -> after {after}  [{status}]",
+                    r.id,
+                    show(&r.before)
+                ));
+            }
+        }
+        out
+    }
+
+    /// Write one tag on `ids`. The ONLY `create-tags` call in the app: it
+    /// refuses outside Live mode, a bad id, a reserved or blank key and a
+    /// blank value itself, so it is safe standing alone. One call per chunk;
+    /// a failed chunk fails only its own ids.
+    fn write_tag(
+        profile: &str,
+        region: &str,
+        ids: &[String],
+        key: &str,
+        value: &str,
+        mode: &Mode,
+    ) -> Vec<(String, std::result::Result<(), String>)> {
+        let fail_all = |msg: String| -> Vec<(String, std::result::Result<(), String>)> {
+            ids.iter().map(|i| (i.clone(), Err(msg.clone()))).collect()
+        };
+        if *mode != Mode::Live {
+            return fail_all("refusing to tag: not in Live mode".to_string());
+        }
+        if let Err(e) = ec2_manager::tag_update::check_key(key) {
+            return fail_all(e);
+        }
+        if let Err(e) = ec2_manager::tag_update::check_value(value) {
+            return fail_all(e);
+        }
+        let tags = ec2_manager::tag_update::tags_json(key, value);
+        let mut out = Vec::new();
+        for chunk in ids.chunks(TAG_UPDATE_CHUNK) {
+            if let Some(bad) = chunk.iter().find(|i| !is_safe_instance_id(i)) {
+                out.extend(chunk.iter().map(|i| (i.clone(), Err(format!("refusing {bad:?}: not an instance id")))));
+                continue;
+            }
+            let res = aws_command()
+                .args(["ec2", "create-tags", "--profile", profile, "--region", region, "--resources"])
+                .args(chunk)
+                .args(["--tags", &tags, "--output", "json"])
+                .output();
+            let verdict: std::result::Result<(), String> = match res {
+                Ok(o) if o.status.success() => Ok(()),
+                Ok(o) => {
+                    let e = String::from_utf8_lossy(&o.stderr);
+                    Err(e.trim().chars().take(300).collect::<String>())
+                }
+                Err(e) => Err(format!("could not run aws: {e}")),
+            };
+            out.extend(chunk.iter().map(|i| (i.clone(), verdict.clone())));
+        }
+        out
+    }
+
     /// What the check's worker thread tells the dialog.
     enum DiskScriptEvent {
         Checked(std::result::Result<ec2_manager::disk_grow::ScriptCheck, String>),
@@ -4749,8 +4875,13 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
     /// Case-insensitive; a blank filter matches everything. The
     /// `{{extraProperties}}` template key is skipped, as everywhere else.
     fn alert_matches_filter(a: &alerts::Alert, filter: &str) -> bool {
-        let words: Vec<String> = filter.split_whitespace().map(|w| w.to_lowercase()).collect();
-        if words.is_empty() {
+        // Comma-separated alternatives (OR); within one, every word must match (AND).
+        let groups: Vec<Vec<String>> = filter
+            .split(',')
+            .map(|g| g.split_whitespace().map(|w| w.to_lowercase()).collect::<Vec<_>>())
+            .filter(|g| !g.is_empty())
+            .collect();
+        if groups.is_empty() {
             return true;
         }
         let mut hay = format!(
@@ -4769,7 +4900,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             }
         }
         let hay = hay.to_lowercase();
-        words.iter().all(|w| hay.contains(w))
+        groups.iter().any(|g| g.iter().all(|w| hay.contains(w)))
     }
 
     impl AlertsWindow {
@@ -11108,6 +11239,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         cfg: ec2_manager::features::FedAuthFeature,
         auto_sign_in: bool,
         tx: Sender<FedEvent>,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
         use ec2_manager::fed_auth::{classify_exit, parse_device_code, FedError, FedOutcome};
         use std::io::{BufRead, BufReader};
@@ -11220,6 +11352,14 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 Ok(Some(status)) => break status.code(),
                 Ok(None) => {}
                 Err(_) => break None,
+            }
+            // "Try again": stop this run quietly; a fresh one has taken over.
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = tx.send(FedEvent::Log("fed up run cancelled (try again)".to_string()));
+                return;
             }
             if Instant::now() >= deadline {
                 timed_out = true;
@@ -13736,6 +13876,10 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         /// Build-time gate for the entry: `duplicate_uuid` enabled and the OS
         /// user named. The entry, dialog and worker all read it.
         fix_uuid_enabled: bool,
+        /// Active "Scripts -> Update Tag" dialog, if any.
+        tag_update_dialog: Option<TagUpdateDialog>,
+        /// `tag_update` enabled and the OS user named.
+        tag_update_enabled: bool,
         /// Whether the Disk Utilization Check entry is shown, set from
         /// `DISK_SCRIPT_VISIBLE`. Nothing in features.json controls it.
         disk_script_enabled: bool,
@@ -14258,6 +14402,8 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         fed_retrying_since: Option<Instant>,
         /// True while a worker is in flight, so nothing can stack runs.
         fed_running: bool,
+        /// Set to stop the current `fed up` worker (the Try again button).
+        fed_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
         /// Window the sign-in drove, closed on success when
         /// `close_browser_on_success` is set. Cleared once used, so a later
         /// run can never close a stale handle -- which by then may belong to
@@ -14978,6 +15124,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 agent_rem_node_queue: std::collections::VecDeque::new(),
                 disk_script_enabled: DISK_SCRIPT_VISIBLE,
                 fix_uuid_dialog: None,
+                tag_update_dialog: None,
+                tag_update_enabled: features
+                    .tag_update_enabled_for(&ec2_manager::features::current_os_user()),
                 fix_uuid_enabled: features
                     .duplicate_uuid_enabled_for(&ec2_manager::features::current_os_user()),
                 vault_iam_enabled: features
@@ -15147,6 +15296,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 fed_next_run_at: None,
                 fed_retrying_since: None,
                 fed_running: false,
+                fed_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 fed_browser_window: None,
                 fed_auto_sign_in: features
                     .fed_auth
@@ -16340,7 +16490,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             let cfg = self.fed_auth_cfg.clone();
             let auto = self.fed_auto_sign_in;
             let tx = self.fed_tx.clone();
-            std::thread::spawn(move || run_fed_worker(cfg, auto, tx));
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            self.fed_cancel = cancel.clone();
+            std::thread::spawn(move || run_fed_worker(cfg, auto, tx, cancel));
         }
 
         fn fed_status_line(&self) -> Option<(egui::Color32, String)> {
@@ -29537,6 +29689,460 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             self.fix_uuid_dialog = Some(dlg);
         }
 
+        /// Open "Scripts -> Update Tag".
+        fn open_tag_update_dialog(&mut self) {
+            if self.reveal_if_minimized("tag_update") {
+                return;
+            }
+            if !self.tag_update_enabled {
+                return;
+            }
+            let (profile_id, _) = self.default_script_environment();
+            self.tag_update_dialog = Some(TagUpdateDialog {
+                profile_id,
+                running: true,
+                ..Default::default()
+            });
+        }
+
+        /// Write the tag on `rows` (already narrowed to what changes). Every
+        /// refusal is re-checked here, whatever the button did.
+        fn start_tag_update_run(&mut self, dlg: &mut TagUpdateDialog, rows: Vec<TagUpdateRow>) {
+            if !self.tag_update_enabled || dlg.rx.is_some() || rows.is_empty() {
+                return;
+            }
+            if let Err(e) = ec2_manager::tag_update::check_key(&dlg.key)
+                .and_then(|_| ec2_manager::tag_update::check_value(&dlg.value))
+            {
+                dlg.error = Some(e);
+                return;
+            }
+            let Some(aws) = self
+                .profile_inventory_cache
+                .get(&dlg.profile_id)
+                .map(|(_, c)| c.clone())
+            else {
+                dlg.error = Some("no AWS context for that account".to_string());
+                return;
+            };
+            if aws.mode != Mode::Live {
+                dlg.error = Some("Live mode only: this profile is Sim.".to_string());
+                return;
+            }
+            if let Some(warn) = self.script_env_auth_warning(&dlg.profile_id) {
+                dlg.error = Some(warn);
+                return;
+            }
+            self.dock.set_running("tag_update");
+            dlg.error = None;
+            dlg.generation += 1;
+            dlg.tick = false;
+            dlg.report_key = dlg.key.clone();
+            dlg.report = rows
+                .into_iter()
+                .map(|mut r| {
+                    r.after = Some(dlg.value.clone());
+                    r.result = None;
+                    r
+                })
+                .collect();
+            let account = self.profile_display_name(&dlg.profile_id);
+            self.log_warn(format!(
+                "update tag: APPLY {} = \"{}\" on {} instance(s) in {account}",
+                dlg.key,
+                dlg.value,
+                dlg.report.len()
+            ));
+            let (tx, rx) = mpsc::channel();
+            dlg.rx = Some(rx);
+            let ids: Vec<String> = dlg.report.iter().map(|r| r.id.clone()).collect();
+            let (key, value, generation) = (dlg.key.clone(), dlg.value.clone(), dlg.generation);
+            let egui_ctx = self.egui_ctx.clone();
+            std::thread::spawn(move || {
+                let results = write_tag(&aws.profile, &aws.region, &ids, &key, &value, &aws.mode);
+                let _ = tx.send(TagUpdateEvent::Done { generation, results });
+                if let Some(c) = &egui_ctx {
+                    c.request_repaint();
+                }
+            });
+        }
+
+        /// The write has answered: fill the report, log it, refresh the
+        /// account's inventory so the table shows the new tags.
+        fn finish_tag_update_run(
+            &mut self,
+            dlg: &mut TagUpdateDialog,
+            results: Vec<(String, std::result::Result<(), String>)>,
+        ) {
+            dlg.rx = None;
+            for (id, res) in results {
+                if let Some(r) = dlg.report.iter_mut().find(|r| r.id == id) {
+                    r.result = Some(res);
+                }
+            }
+            let ok = dlg.report.iter().filter(|r| matches!(r.result, Some(Ok(())))).count();
+            let total = dlg.report.len();
+            let lines = tag_update_report_lines(&dlg.report_key, &dlg.report);
+            for l in &lines {
+                if l.contains("[FAILED") {
+                    self.log_warn(format!("update tag: {l}"));
+                } else {
+                    self.log_info(format!("update tag: {l}"));
+                }
+            }
+            self.log_info(format!("update tag: {ok} of {total} instance(s) updated"));
+            self.dock.report(
+                "tag_update",
+                if ok == total { DockStatus::Good } else { DockStatus::Bad },
+                &format!("{ok} of {total} updated"),
+            );
+            let pid = dlg.profile_id.clone();
+            self.enqueue_refresh(&pid, true, true);
+        }
+
+        /// Render the "Scripts -> Update Tag" modal.
+        fn render_tag_update_dialog(&mut self, ctx: &egui::Context) {
+            let Some(mut dlg) = self.tag_update_dialog.take() else {
+                return;
+            };
+            if !self.tag_update_enabled {
+                return;
+            }
+            let mut events = Vec::new();
+            if let Some(rx) = &dlg.rx {
+                while let Ok(e) = rx.try_recv() {
+                    events.push(e);
+                }
+            }
+            for TagUpdateEvent::Done { generation, results } in events {
+                if generation == dlg.generation {
+                    self.finish_tag_update_run(&mut dlg, results);
+                }
+            }
+            if !self.dock.begin("tag_update", "Scripts \u{2014} Update Tag") {
+                self.tag_update_dialog = Some(dlg);
+                return;
+            }
+
+            let accounts: Vec<(String, String)> = {
+                let mut v: Vec<(String, String)> = self
+                    .profile_inventory_cache
+                    .keys()
+                    .map(|id| (id.clone(), self.profile_display_name(id)))
+                    .collect();
+                v.sort_by(|a, b| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()));
+                v
+            };
+            let instances: Vec<Instance> = self
+                .profile_inventory_cache
+                .get(&dlg.profile_id)
+                .map(|(inv, _)| inv.instances.clone())
+                .unwrap_or_default();
+            let live = self
+                .profile_inventory_cache
+                .get(&dlg.profile_id)
+                .is_some_and(|(_, c)| c.mode == Mode::Live);
+            let auth_warning = self.script_env_auth_warning(&dlg.profile_id);
+            let envs = ec2_manager::tag_update::environments(&instances);
+            let apps = ec2_manager::tag_update::applications(&instances, dlg.env.as_deref());
+            let keys = ec2_manager::tag_update::tag_keys(&instances);
+            let scope = ec2_manager::tag_update::Scope {
+                env: dlg.env.clone(),
+                app: dlg.app.clone(),
+                running: dlg.running,
+                stopped: dlg.stopped,
+            };
+            let targets: Vec<Instance> =
+                ec2_manager::tag_update::matches(&instances, &scope).into_iter().cloned().collect();
+            let key_ok = ec2_manager::tag_update::check_key(&dlg.key);
+            let value_check = ec2_manager::tag_update::check_value(&dlg.value);
+            let suggestions = if dlg.key.is_empty() {
+                Vec::new()
+            } else {
+                ec2_manager::tag_update::values_in_use(&instances, &dlg.key)
+            };
+            let busy = dlg.rx.is_some();
+            // What would change: ticked targets that do not already hold the value.
+            let changing: Vec<TagUpdateRow> = targets
+                .iter()
+                .filter(|t| !dlg.unticked.contains(&t.instance_id))
+                .filter(|t| !ec2_manager::tag_update::already_set(t, &dlg.key, &dlg.value))
+                .map(|t| TagUpdateRow {
+                    env: t.env.clone().unwrap_or_else(|| "(no environment)".to_string()),
+                    id: t.instance_id.clone(),
+                    name: t.name.clone().unwrap_or_default(),
+                    before: t.tags.get(&dlg.key).cloned(),
+                    after: None,
+                    result: None,
+                })
+                .collect();
+            // Any change to what would be written drops the tick.
+            let sig = format!(
+                "{}|{}|{}|{}",
+                dlg.profile_id,
+                dlg.key,
+                dlg.value,
+                changing.iter().map(|r| r.id.as_str()).collect::<Vec<_>>().join(",")
+            );
+            if sig != dlg.tick_sig {
+                dlg.tick_sig = sig;
+                dlg.tick = false;
+            }
+            let can_apply = !busy
+                && live
+                && auth_warning.is_none()
+                && key_ok.is_ok()
+                && value_check.is_ok()
+                && !changing.is_empty()
+                && dlg.tick;
+
+            let mut window_open = true;
+            let mut do_apply = false;
+            let mut minimize = false;
+            let amber = egui::Color32::from_rgb(220, 150, 60);
+            let red = egui::Color32::from_rgb(220, 80, 80);
+            let green = egui::Color32::from_rgb(60, 190, 90);
+
+            egui::Window::new("Scripts \u{2014} Update Tag")
+                .id(egui::Id::new("tag_update"))
+                .collapsible(false)
+                .resizable(true)
+                .open(&mut window_open)
+                .pivot(egui::Align2::CENTER_CENTER)
+                .default_pos(ctx.content_rect().center())
+                .default_width(760.0)
+                .show(ctx, |ui| {
+                    minimize |= minimize_row(ui);
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, true])
+                        .max_height((ctx.content_rect().height() - 120.0).max(240.0))
+                        .show(ui, |ui| {
+                    ui.add_enabled_ui(!busy, |ui| {
+                        egui::Grid::new("tag_update_grid").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+                            ui.label("Account:");
+                            let shown = accounts
+                                .iter()
+                                .find(|(id, _)| *id == dlg.profile_id)
+                                .map(|(_, n)| n.clone())
+                                .unwrap_or_else(|| "Select...".to_string());
+                            egui::ComboBox::from_id_salt("tag_update_account")
+                                .selected_text(shown)
+                                .width(360.0)
+                                .show_ui(ui, |ui| {
+                                    for (id, name) in &accounts {
+                                        if ui.selectable_label(*id == dlg.profile_id, name).clicked() {
+                                            dlg.profile_id = id.clone();
+                                            dlg.env = None;
+                                            dlg.app = None;
+                                            dlg.key.clear();
+                                            dlg.unticked.clear();
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label("Environment:");
+                            egui::ComboBox::from_id_salt("tag_update_env")
+                                .selected_text(dlg.env.clone().unwrap_or_else(|| "Any".to_string()))
+                                .width(360.0)
+                                .show_ui(ui, |ui| {
+                                    if ui.selectable_label(dlg.env.is_none(), "Any").clicked() {
+                                        dlg.env = None;
+                                        dlg.app = None;
+                                        dlg.unticked.clear();
+                                    }
+                                    for e in &envs {
+                                        if ui.selectable_label(dlg.env.as_deref() == Some(e.as_str()), e).clicked() {
+                                            dlg.env = Some(e.clone());
+                                            dlg.app = None;
+                                            dlg.unticked.clear();
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label("Application name:");
+                            egui::ComboBox::from_id_salt("tag_update_app")
+                                .selected_text(dlg.app.clone().unwrap_or_else(|| "Any".to_string()))
+                                .width(360.0)
+                                .show_ui(ui, |ui| {
+                                    if ui.selectable_label(dlg.app.is_none(), "Any").clicked() {
+                                        dlg.app = None;
+                                        dlg.unticked.clear();
+                                    }
+                                    for a in &apps {
+                                        if ui.selectable_label(dlg.app.as_deref() == Some(a.as_str()), a).clicked() {
+                                            dlg.app = Some(a.clone());
+                                            dlg.unticked.clear();
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label("Instances:");
+                            ui.horizontal(|ui| {
+                                if ui.checkbox(&mut dlg.running, "Running").changed() {
+                                    dlg.unticked.clear();
+                                }
+                                if ui.checkbox(&mut dlg.stopped, "Stopped").changed() {
+                                    dlg.unticked.clear();
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label("Tag:");
+                            egui::ComboBox::from_id_salt("tag_update_key")
+                                .selected_text(if dlg.key.is_empty() { "Select a tag...".to_string() } else { dlg.key.clone() })
+                                .width(360.0)
+                                .show_ui(ui, |ui| {
+                                    for k in &keys {
+                                        if ui.selectable_label(dlg.key == *k, k).clicked() {
+                                            dlg.key = k.clone();
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label("New value:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut dlg.value)
+                                    .hint_text("the value to write")
+                                    .desired_width(360.0),
+                            );
+                            ui.end_row();
+                        });
+                        if !suggestions.is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.weak("In use:");
+                                for v in suggestions.iter().take(10) {
+                                    if ui.small_button(v).on_hover_text("Use this value").clicked() {
+                                        dlg.value = v.clone();
+                                    }
+                                }
+                            });
+                        }
+                    });
+
+                    ui.add_space(4.0);
+                    if !scope.is_aimed() {
+                        ui.label("Pick an environment and/or an application name.");
+                    } else if targets.is_empty() {
+                        note_label(ui, amber, "No instance matches (check the Running / Stopped boxes).");
+                    } else {
+                        ui.label(egui::RichText::new(format!("Instances ({})", targets.len())).strong());
+                        egui::ScrollArea::vertical().id_salt("tag_update_targets").max_height(240.0).show(ui, |ui| {
+                            egui::Grid::new("tag_update_list").striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
+                                for t in &targets {
+                                    let mut on = !dlg.unticked.contains(&t.instance_id);
+                                    if ui.add_enabled(!busy, egui::Checkbox::without_text(&mut on)).changed() {
+                                        if on {
+                                            dlg.unticked.remove(&t.instance_id);
+                                        } else {
+                                            dlg.unticked.insert(t.instance_id.clone());
+                                        }
+                                    }
+                                    ui.monospace(&t.instance_id);
+                                    ui.label(t.name.clone().unwrap_or_default());
+                                    ui.weak(t.env.clone().unwrap_or_default());
+                                    ui.weak(&t.state);
+                                    if dlg.key.is_empty() {
+                                        ui.label("");
+                                    } else if ec2_manager::tag_update::already_set(t, &dlg.key, &dlg.value) {
+                                        ui.weak("already set");
+                                    } else {
+                                        ui.label(format!(
+                                            "{} = {}",
+                                            dlg.key,
+                                            t.tags.get(&dlg.key).map(|v| format!("\"{v}\"")).unwrap_or_else(|| "(none)".to_string())
+                                        ));
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                        });
+                    }
+                    if scope.is_aimed() && !live {
+                        note_label(ui, red, "Live mode only: this profile is Sim.");
+                    }
+                    if let Some(warn) = &auth_warning {
+                        note_label(ui, red, warn);
+                    }
+                    if let Err(e) = &key_ok {
+                        if !dlg.key.is_empty() {
+                            note_label(ui, red, e);
+                        }
+                    }
+                    if let (Err(e), false) = (&value_check, dlg.value.is_empty()) {
+                        note_label(ui, red, e);
+                    }
+                    if let Some(err) = &dlg.error {
+                        note_label(ui, red, err);
+                    }
+
+                    ui.add_space(6.0);
+                    ui.add_enabled_ui(!busy && !changing.is_empty() && key_ok.is_ok() && value_check.is_ok(), |ui| {
+                        ui.checkbox(
+                            &mut dlg.tick,
+                            format!(
+                                "I understand this sets {} = \"{}\" on {} instance(s)",
+                                dlg.key,
+                                dlg.value,
+                                changing.len()
+                            ),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(can_apply, egui::Button::new("Apply"))
+                            .on_disabled_hover_text("Pick targets, a tag and a value, then tick the box above.")
+                            .clicked()
+                        {
+                            do_apply = true;
+                        }
+                        if busy {
+                            ui.spinner();
+                            ui.label("Writing tags... (minimize to keep working; it cannot be closed until this finishes)");
+                        }
+                    });
+
+                    if !dlg.report.is_empty() && !busy {
+                        ui.add_space(8.0);
+                        let ok = dlg.report.iter().filter(|r| matches!(r.result, Some(Ok(())))).count();
+                        let c = if ok == dlg.report.len() { green } else { red };
+                        note_label(ui, c, format!("{ok} of {} instance(s) updated", dlg.report.len()));
+                        let text = tag_update_report_lines(&dlg.report_key, &dlg.report).join("\n");
+                        if ui.small_button("Copy report").clicked() {
+                            ui.ctx().copy_text(text.clone());
+                        }
+                        egui::ScrollArea::vertical().id_salt("tag_update_report").max_height(260.0).show(ui, |ui| {
+                            for l in text.lines() {
+                                ui.monospace(l);
+                            }
+                        });
+                    }
+                        });
+                });
+
+            if minimize {
+                self.dock.minimize("tag_update");
+            }
+            if !window_open && !busy {
+                self.tag_update_dialog = None;
+                return;
+            }
+            if busy {
+                ctx.request_repaint_after(Duration::from_millis(500));
+            }
+            if do_apply && can_apply {
+                self.start_tag_update_run(&mut dlg, changing);
+            }
+            self.tag_update_dialog = Some(dlg);
+        }
+
         /// Open "Scripts -> Disk Utilization Check". Priming the accounts'
         /// inventories is what makes their instances findable by id or name.
         fn open_disk_script_dialog(&mut self) {
@@ -31220,6 +31826,13 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 .max_height((ctx.content_rect().height() - 40.0).max(300.0))
                 .show(ctx, |ui| {
                     minimize |= minimize_row(ui);
+                    // One scroll area around the whole body: the window is capped
+                    // at the screen's height, so a tall dialog (several
+                    // environments, a report) scrolls instead of running off it.
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, true])
+                        .max_height((ctx.content_rect().height() - 90.0).max(240.0))
+                        .show(ui, |ui| {
                     ui.label(if dlg.ansible_only {
                         "Run a playbook from the CatalystDevOps ansible directory on the hosts below, from a bastion."
                     } else {
@@ -31702,6 +32315,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                              Logs -> Sources -> Agent Remediation.",
                         );
                     }
+                    });
                 });
 
             if minimize {
@@ -51016,6 +51630,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 self.render_vault_health_dialog(ctx);
                 self.render_disk_script_dialog(ctx);
                 self.render_fix_uuid_dialog(ctx);
+                self.render_tag_update_dialog(ctx);
                 self.render_agent_rem_dialog(ctx);
                 self.poll_vault_health_run(ctx);
                 self.poll_agent_rem_node_run(ctx);
@@ -51584,6 +52199,20 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                             self.log_error(format!("fed_auth: {e}"));
                                         }
                                     }
+                                    if ui
+                                        .small_button("Try again")
+                                        .on_hover_text(
+                                            "Stop this sign-in and start fed up again with a fresh code",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.log_info("fed_auth: try again pressed");
+                                        self.fed_cancel
+                                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                                        self.close_fed_browser_window();
+                                        self.fed_running = false;
+                                        self.start_fed_run("try again".to_string());
+                                    }
                                 }
                                 _ => {}
                             }
@@ -51695,6 +52324,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                             + usize::from(self.vault_iam_delete_enabled)
                             + usize::from(self.cassandra_cert_enabled)
                             + usize::from(self.fix_uuid_enabled)
+                            + usize::from(self.tag_update_enabled)
                             + self.default_scripts.len()
                             + self.config.personal_scripts.len();
                         let mut open_dialog: Option<UserScriptMode> = None;
@@ -51711,6 +52341,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         let mut open_ansible_deploy = false;
                         let mut open_cassandra = false;
                         let mut open_fix_uuid = false;
+                        let mut open_tag_update = false;
                         let mut open_user_sync = false;
                         egui::ComboBox::from_id_salt("scripts_menu")
                             .selected_text(format!("Scripts ({script_count})"))
@@ -51885,6 +52516,20 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                     open_fix_uuid = true;
                                     ui.close();
                                 }
+                                if self.tag_update_enabled
+                                    && ui
+                                        .selectable_label(false, "Update Tag")
+                                        .on_hover_text(
+                                            "Set one EC2 tag to a new value on the running \
+                                             and/or stopped instances of an environment and \
+                                             ApplicationName. Shows before and after per \
+                                             instance and logs it.",
+                                        )
+                                        .clicked()
+                                {
+                                    open_tag_update = true;
+                                    ui.close();
+                                }
 
                                 if self.vault_iam_enabled
                                     && ui
@@ -52050,6 +52695,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         }
                         if open_fix_uuid {
                             self.open_fix_uuid_dialog();
+                        }
+                        if open_tag_update {
+                            self.open_tag_update_dialog();
                         }
                         if open_agent_rem {
                             self.open_agent_rem_dialog();
@@ -76699,6 +77347,47 @@ drwxr-xr-x 5 user user 4096 Jan 10 12:00 ..
         }
 
         #[test]
+        fn create_tags_has_exactly_one_call_site() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let needle = format!("\"create-{}\"", "tags");
+            let hits: Vec<usize> = src
+                .lines()
+                .enumerate()
+                .filter(|(_, l)| !l.trim_start().starts_with("//") && l.contains(&needle))
+                .map(|(n, _)| n + 1)
+                .collect();
+            assert_eq!(hits.len(), 1, "{needle} must appear once, found at lines {hits:?}");
+        }
+
+        #[test]
+        fn the_tag_report_lists_environment_instance_before_and_after() {
+            let rows = vec![
+                TagUpdateRow {
+                    env: "DEV1".into(),
+                    id: "i-00000001".into(),
+                    name: "c1".into(),
+                    before: Some("old".into()),
+                    after: Some("new".into()),
+                    result: Some(Ok(())),
+                },
+                TagUpdateRow {
+                    env: "DEV2".into(),
+                    id: "i-00000002".into(),
+                    name: String::new(),
+                    before: None,
+                    after: Some("new".into()),
+                    result: Some(Err("denied".into())),
+                },
+            ];
+            let text = tag_update_report_lines("Owner", &rows).join("\n");
+            assert!(text.contains("Environment DEV1: 1 instance(s)"));
+            assert!(text.contains("i-00000001 (c1): Owner before \"old\" -> after \"new\"  [OK]"));
+            assert!(text.contains("Environment DEV2"));
+            assert!(text.contains("before (none) -> after (none)  [FAILED: denied]"));
+        }
+
+        #[test]
         fn modify_volume_has_exactly_one_call_site() {
             let whole = include_str!("ec2_manager_gui.rs");
             let src = &whole[..whole.find("    mod tests {").expect("the test module")];
@@ -86794,6 +87483,11 @@ fed_expire = 4000000000
             assert!(alert_matches_filter(&a, "node-exporter dev1"));
             assert!(alert_matches_filter(&a, "CASSANDRA"));
             assert!(!alert_matches_filter(&a, "dev1 kafka"));
+            assert!(alert_matches_filter(&a, "kafka, dev1"));
+            assert!(alert_matches_filter(&a, "kafka,cassandra"));
+            assert!(!alert_matches_filter(&a, "kafka,zookeeper"));
+            assert!(alert_matches_filter(&a, ",,dev1,"));
+            assert!(alert_matches_filter(&a, " , "));
         }
 
         #[test]
