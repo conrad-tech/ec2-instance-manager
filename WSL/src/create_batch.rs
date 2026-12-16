@@ -200,6 +200,51 @@ pub fn order_report(results: &[JobResult]) -> Vec<(String, Tone)> {
     out
 }
 
+/// The finished batch's popup: title, success, tone lines (the ordered
+/// report, then a `not run` line for cancelled jobs, then any drift the
+/// sync phase could not repair), and the failed jobs' details, each under a
+/// `== user @ ENV ==` heading (None when no failure carried any).
+pub fn batch_summary(
+    results: &[JobResult],
+    cancelled: usize,
+    notes: &[String],
+) -> (String, bool, Vec<(String, Tone)>, Option<String>) {
+    let failed = results.iter().filter(|r| !r.ok).count();
+    let title = if failed == 0 {
+        "Users Created".to_string()
+    } else {
+        format!("Users Created - {failed} FAILED")
+    };
+    let mut lines = order_report(results);
+    if cancelled > 0 {
+        lines.push((format!("{cancelled} not run (queue cancelled)"), Tone::Plain));
+    }
+    if !notes.is_empty() {
+        lines.push(("Left unrepaired:".to_string(), Tone::Warn));
+        for n in notes {
+            lines.push((n.clone(), Tone::Warn));
+        }
+    }
+    let blocks: Vec<String> = results
+        .iter()
+        .filter(|r| !r.ok)
+        .filter_map(|r| {
+            let d = r.details.as_deref()?.trim();
+            if d.is_empty() {
+                return None;
+            }
+            let env = if r.key.env.trim().is_empty() {
+                r.key.account_id.clone()
+            } else {
+                r.key.env.trim().to_uppercase()
+            };
+            Some(format!("== {} @ {} ==\n{}", r.username, env, d))
+        })
+        .collect();
+    let details = if blocks.is_empty() { None } else { Some(blocks.join("\n\n")) };
+    (title, failed == 0, lines, details)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -397,5 +442,53 @@ mod tests {
     fn report_all_ok_headline() {
         let r = vec![res("a", k("A", "DEV1"), true), res("b", k("A", "DEV1"), true)];
         assert_eq!(order_report(&r)[0], ("All 2 created".to_string(), Tone::Good));
+    }
+
+    #[test]
+    fn summary_puts_failures_first_and_names_the_count() {
+        let mut r = vec![
+            res("a", k("A", "dev1"), true),
+            res("b", k("A", "dev1"), false),
+            res("c", k("A", "QA"), false),
+        ];
+        r[1].details = Some("tab text b".into());
+        r[0].details = Some("ok details never shown".into());
+        let (title, ok, lines, details) = batch_summary(&r, 0, &[]);
+        assert_eq!(title, "Users Created - 2 FAILED");
+        assert!(!ok);
+        assert_eq!(lines[0], ("2 of 3 failed".to_string(), Tone::Bad));
+        assert_eq!(lines[1].1, Tone::Bad);
+        assert!(lines[1].0.starts_with("FAILED  b"));
+        assert_eq!(lines[2].1, Tone::Bad);
+        assert_eq!(lines[3].1, Tone::Plain);
+        assert_eq!(lines.len(), 4);
+        let d = details.expect("a failure carried details");
+        assert!(d.contains("== b @ DEV1 ==\ntab text b"));
+        assert!(!d.contains("ok details"));
+        assert!(!d.contains("== c"));
+    }
+
+    #[test]
+    fn summary_all_ok_with_cancelled_and_notes() {
+        let r = vec![res("a", k("A", "DEV1"), true)];
+        let notes = vec!["DEV1: SHARED-ID 1011".to_string()];
+        let (title, ok, lines, details) = batch_summary(&r, 2, &notes);
+        assert_eq!(title, "Users Created");
+        assert!(ok);
+        assert!(details.is_none());
+        assert_eq!(lines[0], ("All 1 created".to_string(), Tone::Good));
+        assert_eq!(lines[2], ("2 not run (queue cancelled)".to_string(), Tone::Plain));
+        assert_eq!(lines[3], ("Left unrepaired:".to_string(), Tone::Warn));
+        assert_eq!(lines[4], ("DEV1: SHARED-ID 1011".to_string(), Tone::Warn));
+        assert_eq!(lines.len(), 5);
+    }
+
+    #[test]
+    fn summary_without_failure_details_has_none() {
+        let r = vec![res("a", k("A", "DEV1"), false)];
+        let (title, ok, _, details) = batch_summary(&r, 0, &[]);
+        assert_eq!(title, "Users Created - 1 FAILED");
+        assert!(!ok);
+        assert!(details.is_none());
     }
 }

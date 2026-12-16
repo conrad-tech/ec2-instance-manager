@@ -34164,11 +34164,18 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 }
                 return;
             }
+            // Finishing waits only for this batch's own run, never for
+            // unrelated Scripts runs; only starting a new job does.
+            if batch.jobs.is_empty() {
+                if idle {
+                    self.finish_create_batch();
+                }
+                return;
+            }
             if !(idle && others_idle) {
                 return;
             }
             let Some(job) = batch.jobs.pop_front() else {
-                self.finish_create_batch();
                 return;
             };
             let shared = batch.shared;
@@ -34227,6 +34234,11 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     self.log_error(format!(
                         "create batch: bastions for {name} not in sync, {failed} job(s) not run: {e}"
                     ));
+                    let n = failed;
+                    self.set_script_status(
+                        format!("Bastions for {name} not in sync - {n} job(s) skipped"),
+                        ScriptState::Failed,
+                    );
                     continue;
                 }
                 if !outcome.report.trim().is_empty() {
@@ -34257,6 +34269,11 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     return batch.syncing.is_some() || !batch.sync_pairs.is_empty();
                 }
                 let (key, pid, sid) = batch.sync_pairs.pop_front().expect("a pair");
+                // Its environment's jobs were already failed or cancelled:
+                // no live repairs for jobs that will not run.
+                if !batch.jobs.iter().any(|j| j.key == key) {
+                    continue;
+                }
                 let n = batch.sync_total - batch.sync_pairs.len();
                 let total = batch.sync_total;
                 let name = batch_env_label(&key);
@@ -34273,6 +34290,11 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     self.log_error(format!(
                         "create batch: no AWS context for {name}, {count} job(s) not run"
                     ));
+                    let n = count;
+                    self.set_script_status(
+                        format!("Bastions for {name} not in sync - {n} job(s) skipped"),
+                        ScriptState::Failed,
+                    );
                     continue;
                 };
                 if let Some(batch) = self.create_batch.as_mut() {
@@ -34314,39 +34336,44 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         fn cancel_create_batch_queue(&mut self) {
             if let Some(batch) = self.create_batch.as_mut() {
                 let n = batch.jobs.len();
+                let batch_syncing = batch.syncing.is_some();
                 batch.sync_pairs.clear();
                 batch.jobs.clear();
                 batch.cancelled += n;
                 self.log_warn(format!("create batch: queue cancelled, {n} job(s) not run"));
+                if batch_syncing {
+                    self.log_info(
+                        "create batch: the bastion check already running will still finish",
+                    );
+                }
             }
         }
 
-        /// The batch is done. Interim: log each result and say the count on
-        /// the status line (the summary popup replaces this).
+        /// The batch is done: one popup, failures first and red, the popup
+        /// itself red when anything failed. The batch is taken first, so
+        /// `show_script_result` shows the popup instead of capturing it.
         fn finish_create_batch(&mut self) {
             let Some(batch) = self.create_batch.take() else {
                 return;
             };
-            for r in &batch.results {
-                let line = format!(
-                    "create batch result: {} @ {}: {}",
-                    r.username, r.key.env, r.message
-                );
-                if r.ok {
-                    self.log_info(line);
-                } else {
+            let (title, success, lines, details) = ec2_manager::create_batch::batch_summary(
+                &batch.results,
+                batch.cancelled,
+                &batch.notes,
+            );
+            for (text, tone) in &lines {
+                let line = format!("create batch: {text}");
+                if *tone == ec2_manager::vault_health::Tone::Bad {
                     self.log_error(line);
+                } else {
+                    self.log_info(line);
                 }
             }
-            let ok = batch.results.iter().filter(|r| r.ok).count();
-            if batch.cancelled > 0 {
-                self.log_warn(format!("create batch: {} not run", batch.cancelled));
+            let text = lines.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n");
+            self.show_script_result(title, text, success, None, details);
+            if let Some(popup) = self.script_result_popup.as_mut() {
+                popup.tone_lines = Some(lines);
             }
-            let state = if ok == batch.total { ScriptState::Ok } else { ScriptState::Failed };
-            self.set_script_status(
-                format!("Batch finished: {ok}/{} created", batch.total),
-                state,
-            );
         }
 
         /// Dispatch a Scripts action. Create runs immediately; delete first
@@ -34828,7 +34855,19 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         /// `message` line for the duration of a run so the run status is the
         /// only thing shown (yellow while running, red on failure).
         fn set_script_status(&mut self, text: impl Into<String>, state: ScriptState) {
-            self.script_status = Some((text.into(), state));
+            let mut text: String = text.into();
+            // While a batch job runs, its sub-steps keep the batch progress
+            // in front. Outside a batch the wording is unchanged.
+            if let Some(batch) = self.create_batch.as_ref() {
+                if let Some(job) = batch.current.as_ref() {
+                    let prefix =
+                        batch_status_text(batch.results.len(), batch.total, &job.username, &job.key);
+                    if !text.starts_with(&prefix) {
+                        text = format!("{prefix} - {text}");
+                    }
+                }
+            }
+            self.script_status = Some((text, state));
             self.script_status_ok_at = None;
             self.script_status_highlight = None;
             self.message = String::new();
@@ -74181,6 +74220,41 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             assert!(start.contains("distinct_pairs("));
             let cancel = method_body(src, "fn cancel_create_batch_queue(");
             assert!(cancel.contains("sync_pairs.clear()"));
+        }
+
+        #[test]
+        fn the_batch_summary_is_failures_first_and_red() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let fin = method_body(src, "fn finish_create_batch(");
+            let take_at = fin.find("self.create_batch.take()").expect("the batch is taken");
+            let show_at = fin.find("self.show_script_result(").expect("a popup");
+            assert!(take_at < show_at, "create_batch must be None before the popup, or it is captured");
+            assert!(fin.contains("ec2_manager::create_batch::batch_summary("));
+            let tone_at = fin.find("popup.tone_lines = Some(").expect("tone lines set");
+            assert!(show_at < tone_at);
+            // The empty-queue finish does not wait for unrelated Scripts runs.
+            let drive = method_body(src, "fn advance_create_batch(");
+            let finish_at = drive.find("self.finish_create_batch()").expect("finish");
+            let gate_at = drive.find("if !(idle && others_idle)").expect("start gate");
+            assert!(finish_at < gate_at, "finishing is not behind other_scripts_run_in_flight");
+            // A pair whose environment has no jobs left is skipped.
+            let sync = method_body(src, "fn advance_batch_sync(");
+            assert!(sync.contains("if !batch.jobs.iter().any(|j| j.key == key) {"));
+            // Both failing arms say so on the status line.
+            assert_eq!(
+                sync.matches("format!(\"Bastions for {name} not in sync - {n} job(s) skipped\")").count(),
+                2
+            );
+            // The start branch waits for the previous pair and the per-job preflight.
+            let pop_at = sync.find("sync_pairs.pop_front()").expect("pop");
+            assert!(sync[..pop_at].contains("batch.syncing.is_some()"));
+            assert!(sync[..pop_at].contains("self.pending_create.is_none()"));
+            let cancel = method_body(src, "fn cancel_create_batch_queue(");
+            assert!(cancel.contains("will still finish"));
+            // Per-job status writes keep the batch progress in front.
+            let status = method_body(src, "fn set_script_status(");
+            assert!(status.contains("batch_status_text("));
         }
 
         #[test]
