@@ -1898,6 +1898,25 @@ mod gui {
         secondary_query: String,
     }
 
+    /// Options shared by every job of a multi-user create batch.
+    #[derive(Clone, Copy)]
+    #[allow(dead_code)] // read by the driver added in the next task
+    struct BatchShared {
+        grant_sudo: bool,
+        send_email: bool,
+    }
+
+    /// A queued multi-user create: jobs waiting, the one running, and the
+    /// finished results. Popped by the batch driver.
+    #[allow(dead_code)] // fields are read by the driver added in the next task
+    struct CreateBatch {
+        jobs: VecDeque<ec2_manager::create_batch::BatchJob>,
+        current: Option<ec2_manager::create_batch::BatchJob>,
+        results: Vec<ec2_manager::create_batch::JobResult>,
+        shared: BatchShared,
+        total: usize,
+    }
+
     /// Modal state for the "Scripts → Bastion New User / User Restore /
     /// User Delete" dialog. The same modal serves all three; `mode` selects.
     struct CreateUserDialog {
@@ -13880,6 +13899,8 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         edit_menu_flash_start: Option<Instant>,
         /// Active "Scripts → create_new_user.sh" dialog, if any.
         create_user_dialog: Option<CreateUserDialog>,
+        /// The multi-user create in progress, if any.
+        create_batch: Option<CreateBatch>,
         /// The create/restore dialog, parked while the operator decides what
         /// to do about a PEM whose name points at another environment.
         pem_env_prompt: Option<PemEnvPrompt>,
@@ -15137,6 +15158,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 show_file_browser_defaults: false,
                 edit_menu_flash_start: None,
                 create_user_dialog: None,
+                create_batch: None,
                 pem_env_prompt: None,
                 ticket_check: None,
                 delete_saved_pem: None,
@@ -28586,26 +28608,39 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             }
 
             if do_run && dlg.mode == UserScriptMode::Create {
-                // The run path below still creates ONE user: until the batch
-                // runner exists it takes the first card and that card's
-                // first environment and bastion pair.
-                if let Some(first) = dlg.users.first() {
-                    dlg.username = first.username.clone();
-                    dlg.ticket = first
-                        .tickets
-                        .iter()
-                        .map(|t| t.trim())
-                        .find(|t| !t.is_empty())
-                        .unwrap_or("")
-                        .to_string();
-                    if let Some(k) = first.envs.first().cloned() {
-                        dlg.env_profile_id = k.account_id.clone();
-                        dlg.env_name = k.env.clone();
-                        if let Some(r) = dlg.bastions.iter().find(|r| r.b.key == k) {
-                            dlg.primary_id = r.b.primary_id.clone();
-                            dlg.secondary_id = r.b.secondary_id.clone();
-                        }
-                    }
+                let bastions: Vec<ec2_manager::create_batch::EnvBastions> =
+                    dlg.bastions.iter().map(|r| r.b.clone()).collect();
+                if let Err(why) = ec2_manager::create_batch::validate(&dlg.users, &bastions) {
+                    dlg.error = Some(why);
+                    self.create_user_dialog = Some(dlg);
+                    return;
+                }
+                let jobs = ec2_manager::create_batch::expand_jobs(&dlg.users, &bastions);
+                if dlg.use_own_pem && jobs.len() > 1 {
+                    dlg.error = Some(
+                        "Use my own PEM works for one user in one environment only.".to_string(),
+                    );
+                    self.create_user_dialog = Some(dlg);
+                    return;
+                }
+                if jobs.len() > 1 {
+                    self.log_info("jira: ticket check skipped for a batch");
+                    let shared = BatchShared {
+                        grant_sudo: dlg.grant_sudo,
+                        send_email: dlg.send_email,
+                    };
+                    self.start_create_batch(jobs, shared);
+                    self.create_user_dialog = None;
+                    return;
+                }
+                // Exactly one job: the single-user path below, fed from it.
+                if let Some(job) = jobs.into_iter().next() {
+                    dlg.username = job.username.clone();
+                    dlg.ticket = job.tickets.first().cloned().unwrap_or_default();
+                    dlg.env_profile_id = job.key.account_id.clone();
+                    dlg.env_name = job.key.env.clone();
+                    dlg.primary_id = job.primary_id.clone();
+                    dlg.secondary_id = job.secondary_id.clone();
                 }
             }
 
@@ -33938,6 +33973,33 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 "script run opened session tab={tab_id} instance={instance_id}"
             ));
             Some(tab_id)
+        }
+
+        /// Queue a multi-user create. Remembers every environment's bastion
+        /// pair; the driver pops the jobs one at a time.
+        fn start_create_batch(
+            &mut self,
+            jobs: Vec<ec2_manager::create_batch::BatchJob>,
+            shared: BatchShared,
+        ) {
+            for job in &jobs {
+                self.config.set_bastion_selection(
+                    &job.key.account_id,
+                    &job.key.env,
+                    &job.primary_id,
+                    &job.secondary_id,
+                );
+            }
+            let _ = self.config.save();
+            let total = jobs.len();
+            self.log_info(format!("create batch queued: {total} job(s)"));
+            self.create_batch = Some(CreateBatch {
+                jobs: jobs.into(),
+                current: None,
+                results: Vec::new(),
+                shared,
+                total,
+            });
         }
 
         /// Dispatch a Scripts action. Create runs immediately; delete first
@@ -73616,6 +73678,21 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             let grid = body.find("egui::Grid::new(\"cnu_grid\")").expect("grid");
             assert!(body[grid.saturating_sub(120)..grid].contains("!batch"));
             assert!(method_body(src, "fn sync_batch_bastions(").contains("union_envs"));
+        }
+
+        #[test]
+        fn create_run_validates_and_queues_a_batch() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let body = method_body(src, "fn render_create_user_dialog(");
+            assert!(body.contains("create_batch::validate("));
+            assert!(body.contains("create_batch::expand_jobs("));
+            assert!(body.contains("self.start_create_batch("));
+            assert!(body.contains("Use my own PEM works for one user in one environment only."));
+            assert!(body.contains("jira: ticket check skipped for a batch"));
+            // Restore and Delete still reach the runner directly.
+            assert!(body.contains("self.start_user_script_run("));
+            assert!(method_body(src, "fn start_create_batch(").contains("set_bastion_selection("));
         }
 
         #[test]
