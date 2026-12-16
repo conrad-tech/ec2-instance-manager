@@ -4813,6 +4813,42 @@ The secondary's exclusion of the primary matters more here than for the
 tunnel: a pair naming one box makes the user scripts run their commands on it
 twice.
 
+### Bastion New User: several users in one run
+
+The Create dialog takes **N user cards** — username, tickets (Add ticket) and
+environment checkboxes — plus a Primary / Secondary bastion dropdown pair for
+each *ticked* environment (`sync_batch_bastions` keeps the pair list equal to
+the union of ticked environments). The pure model is `src/create_batch.rs`:
+`validate`, `expand_jobs`, `distinct_pairs`, `fail_env`, `order_report`,
+`batch_summary`. Run expands to **one job per (user, environment)**.
+
+- **Sync first, once per distinct bastion pair.** Before any user is created,
+  `advance_batch_sync` runs each distinct pair through `run_create_preflight`
+  once. A pair that cannot be read or synced fails that environment's jobs up
+  front (`fail_env`); divergences the pre-flight cannot repair are listed in
+  the summary under **"Left unrepaired:"**.
+- **Jobs then run strictly serially** through the existing create path,
+  driven by `advance_create_batch` every frame. Serial because uid allocation
+  is the whole reason for the pre-flight: each job still runs its own
+  pre-flight, which picks its uid from a fresh read, so parallel jobs would
+  choose the same number.
+- **No per-job popups.** The ending of each job is captured at
+  `show_script_result` (`record_batch_result`). A job that ends with no report
+  at all is recorded as **failed** ("ended without a report"), never skipped.
+- **Other Scripts runs.** The batch waits for / refuses while any other run is
+  in flight (`other_scripts_run_in_flight`), and Restore, Delete and Vault IAM
+  refuse while a batch runs. **Cancel queue** drops the queued jobs; the
+  running job and a running sync still finish.
+- **The summary** (`finish_create_batch`) lists **FAILED jobs first, in red**,
+  then successes; the title is red `Users Created - N FAILED` when any failed.
+
+Limits, accepted deliberately: an own PEM is offered only for a single job;
+the Jira ticket-vs-person check runs only for one user in one environment
+(batches shape-check tickets only); the manual **Send Email** button and PEM
+path are not offered for batch jobs (the automatic access email still runs).
+**Nothing here has been verified against live bastions** — the model is
+unit-tested and the driver is covered by source scans.
+
 ### Vault IAM Access (Scripts menu)
 
 `src/vault_iam.rs` builds the commands that create a Vault policy and an AWS
