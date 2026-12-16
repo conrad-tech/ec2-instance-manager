@@ -1890,6 +1890,14 @@ mod gui {
         }
     }
 
+    /// One environment's bastion pair in the multi-user Create dialog, with
+    /// the filter text each dropdown shows.
+    struct EnvBastionsUi {
+        b: ec2_manager::create_batch::EnvBastions,
+        primary_query: String,
+        secondary_query: String,
+    }
+
     /// Modal state for the "Scripts → Bastion New User / User Restore /
     /// User Delete" dialog. The same modal serves all three; `mode` selects.
     struct CreateUserDialog {
@@ -1956,6 +1964,12 @@ mod gui {
         /// so picking the script from the menu leaves the user able to type
         /// straight away. Cleared once requested.
         focus_top: bool,
+        /// Create mode: one card per user to create. Restore and Delete keep
+        /// using the single fields above.
+        users: Vec<ec2_manager::create_batch::UserEntry>,
+        /// Create mode: one bastion pair per environment any card ticks,
+        /// kept equal to `union_envs(&users)` by `sync_batch_bastions`.
+        bastions: Vec<EnvBastionsUi>,
     }
 
     /// Modal state for "Scripts → Vault IAM Access".
@@ -22473,6 +22487,41 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             instances
         }
 
+        /// Make the Create dialog's bastion rows match the environments its
+        /// cards tick: rows nobody ticks are dropped, missing ones are loaded
+        /// through `load_bastion_pair` (saved pair, one-candidate preselect),
+        /// and rows that stay keep whatever was picked.
+        fn sync_batch_bastions(&mut self, dlg: &mut CreateUserDialog) {
+            use ec2_manager::create_batch::{union_envs, EnvBastions};
+            let wanted = union_envs(&dlg.users);
+            dlg.bastions.retain(|r| wanted.contains(&r.b.key));
+            let mut old = std::mem::take(&mut dlg.bastions);
+            for key in wanted {
+                if let Some(pos) = old.iter().position(|r| r.b.key == key) {
+                    dlg.bastions.push(old.remove(pos));
+                    continue;
+                }
+                let mut row = EnvBastionsUi {
+                    b: EnvBastions {
+                        key: key.clone(),
+                        primary_id: String::new(),
+                        secondary_id: String::new(),
+                    },
+                    primary_query: String::new(),
+                    secondary_query: String::new(),
+                };
+                self.load_bastion_pair(
+                    &key.account_id,
+                    &key.env,
+                    &mut row.b.primary_id,
+                    &mut row.primary_query,
+                    &mut row.b.secondary_id,
+                    &mut row.secondary_query,
+                );
+                dlg.bastions.push(row);
+            }
+        }
+
         /// Load the cached bastion pair for an account/environment into a
         /// dialog's fields, clearing them when nothing is cached.
         ///
@@ -28088,6 +28137,20 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             let mut do_run = std::mem::take(&mut dlg.run_now);
             let mut do_cancel = false;
             let mut env_changed = false;
+            // Create mode edits a list of user cards; Restore and Delete keep
+            // the single-user grid.
+            let batch = dlg.mode == UserScriptMode::Create;
+            let mut envs_changed = false;
+            let mut focus_first = std::mem::take(&mut dlg.focus_top);
+            let env_warn: Vec<Option<String>> = environments
+                .iter()
+                .map(|e| self.script_env_auth_warning(&e.account_id))
+                .collect();
+            let batch_instances: Vec<Vec<(String, String)>> = dlg
+                .bastions
+                .iter()
+                .map(|r| self.env_instances(&r.b.key.account_id, &r.b.key.env))
+                .collect();
 
             let title = dlg.mode.title();
             egui::Window::new(title)
@@ -28099,6 +28162,117 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 .default_pos(ctx.content_rect().center())
                 .show(ctx, |ui| {
                     minimize |= minimize_row(ui);
+                    if batch {
+                        let many = dlg.users.len() > 1;
+                        let mut remove_idx: Option<usize> = None;
+                        for (i, user) in dlg.users.iter_mut().enumerate() {
+                            egui::Frame::group(ui.style()).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label("User:");
+                                    let user_box = ui.add(
+                                        egui::TextEdit::singleline(&mut user.username)
+                                            .hint_text("firstname.lastname")
+                                            .desired_width(280.0),
+                                    );
+                                    if i == 0 && focus_first {
+                                        focus_first = false;
+                                        user_box.request_focus();
+                                    }
+                                    if many && ui.button("Remove").clicked() {
+                                        remove_idx = Some(i);
+                                    }
+                                });
+                                for (t, ticket) in user.tickets.iter_mut().enumerate() {
+                                    ui.horizontal(|ui| {
+                                        ui.label(if t == 0 {
+                                            "Jira ticket (optional):"
+                                        } else {
+                                            "Jira ticket:"
+                                        });
+                                        ui.add(
+                                            egui::TextEdit::singleline(ticket)
+                                                .hint_text("CATDO-123")
+                                                .desired_width(200.0),
+                                        );
+                                    });
+                                }
+                                if ui.button("Add ticket").clicked() {
+                                    user.tickets.push(String::new());
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.label("Environments:");
+                                    let ticked: Vec<String> = environments
+                                        .iter()
+                                        .zip(env_auth.iter())
+                                        .filter(|(row, _)| {
+                                            user.envs.iter().any(|k| {
+                                                k.account_id == row.account_id
+                                                    && k.env == row.env
+                                            })
+                                        })
+                                        .map(|(row, auth)| {
+                                            script_env_label_with_auth(row, *auth)
+                                        })
+                                        .collect();
+                                    let text = if ticked.is_empty() {
+                                        "Select...".to_string()
+                                    } else {
+                                        ticked.join(", ")
+                                    };
+                                    egui::ComboBox::from_id_salt(format!("cnu_envs_{i}"))
+                                        .selected_text(text)
+                                        .width(280.0)
+                                        .show_ui(ui, |ui| {
+                                            for (row, auth) in
+                                                environments.iter().zip(env_auth.iter())
+                                            {
+                                                let pos = user.envs.iter().position(|k| {
+                                                    k.account_id == row.account_id
+                                                        && k.env == row.env
+                                                });
+                                                let mut on = pos.is_some();
+                                                if ui
+                                                    .checkbox(
+                                                        &mut on,
+                                                        script_env_label_with_auth(
+                                                            row, *auth,
+                                                        ),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    match pos {
+                                                        Some(p) => {
+                                                            user.envs.remove(p);
+                                                        }
+                                                        None => user.envs.push(
+                                                            ec2_manager::create_batch::EnvKey {
+                                                                account_id: row
+                                                                    .account_id
+                                                                    .clone(),
+                                                                env: row.env.clone(),
+                                                            },
+                                                        ),
+                                                    }
+                                                    envs_changed = true;
+                                                }
+                                            }
+                                        });
+                                });
+                            });
+                        }
+                        if let Some(i) = remove_idx {
+                            dlg.users.remove(i);
+                            envs_changed = true;
+                        }
+                        if ui.button("Add user").clicked() {
+                            dlg.users.push(ec2_manager::create_batch::UserEntry {
+                                username: String::new(),
+                                tickets: vec![String::new()],
+                                envs: Vec::new(),
+                            });
+                        }
+                    }
+                    if !batch {
                     egui::Grid::new("cnu_grid")
                         .num_columns(2)
                         .spacing([10.0, 8.0])
@@ -28174,6 +28348,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                             }
                             ui.end_row();
                         });
+                    }
 
                     ui.add_space(4.0);
                     match dlg.mode {
@@ -28213,6 +28388,50 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     }
                     ui.add_space(6.0);
 
+                    // Create: one pair of dropdowns per ticked environment.
+                    let mut batch_warns: Vec<String> = Vec::new();
+                    if batch {
+                        for (n, row) in dlg.bastions.iter_mut().enumerate() {
+                            ui.add_space(6.0);
+                            ui.strong(row.b.key.env.to_uppercase());
+                            let empty: Vec<(String, String)> = Vec::new();
+                            let inst = batch_instances.get(n).unwrap_or(&empty);
+                            Self::bastion_combo_ui(
+                                ui,
+                                &format!("cnu_primary_{n}"),
+                                "Primary Bastion:",
+                                &primary_filter,
+                                &mut row.b.primary_id,
+                                &mut row.primary_query,
+                                inst,
+                            );
+                            Self::bastion_combo_ui(
+                                ui,
+                                &format!("cnu_secondary_{n}"),
+                                "Secondary Bastion:",
+                                &secondary_filter,
+                                &mut row.b.secondary_id,
+                                &mut row.secondary_query,
+                                inst,
+                            );
+                        }
+                        for key in ec2_manager::create_batch::union_envs(&dlg.users) {
+                            if let Some(i) = environments
+                                .iter()
+                                .position(|e| e.account_id == key.account_id)
+                            {
+                                if let Some(w) = &env_warn[i] {
+                                    if !batch_warns.contains(w) {
+                                        batch_warns.push(w.clone());
+                                    }
+                                }
+                            }
+                        }
+                        for w in &batch_warns {
+                            ui.add_space(6.0);
+                            note_label(ui, egui::Color32::from_rgb(220, 80, 80), w);
+                        }
+                    } else {
                     // Primary bastion dropdown (filtered by features.json).
                     Self::bastion_combo_ui(
                         ui,
@@ -28242,6 +28461,17 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         ui.add_space(6.0);
                         note_label(ui, egui::Color32::from_rgb(220, 80, 80), warn);
                     }
+                    }
+                    let auth_warning: Option<String> = if batch {
+                        batch_warns.first().cloned()
+                    } else {
+                        auth_warning.clone()
+                    };
+                    // A card with no username or no environment cannot run.
+                    let cards_incomplete = batch
+                        && dlg.users.iter().any(|u| {
+                            u.username.trim().is_empty() || u.envs.is_empty()
+                        });
 
                     if let Some(err) = &dlg.error {
                         ui.add_space(6.0);
@@ -28304,12 +28534,15 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                 dlg.confirm_protected,
                             ))
                             && restore_has_work
+                            && !cards_incomplete
                             && auth_warning.is_none();
                         if ui
                             .add_enabled(run_enabled, egui::Button::new(run_label))
                             .on_disabled_hover_text(
                                 auth_warning.clone().unwrap_or_else(|| {
-                                    if restore_has_work {
+                                    if cards_incomplete {
+                                        "Every user needs a username and an environment.".to_string()
+                                    } else if restore_has_work {
                                         "Tick the confirmation to enable.".to_string()
                                     } else {
                                         "Tick Reset key, Grant sudo, or both.".to_string()
@@ -28334,6 +28567,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 return;
             }
 
+            if envs_changed {
+                self.sync_batch_bastions(&mut dlg);
+            }
             if env_changed {
                 let (account, env) = (dlg.env_profile_id.clone(), dlg.env_name.clone());
                 self.load_bastion_pair(
@@ -28344,6 +28580,30 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     &mut dlg.secondary_id,
                     &mut dlg.secondary_query,
                 );
+            }
+
+            if do_run && dlg.mode == UserScriptMode::Create {
+                // The run path below still creates ONE user: until the batch
+                // runner exists it takes the first card and that card's
+                // first environment and bastion pair.
+                if let Some(first) = dlg.users.first() {
+                    dlg.username = first.username.clone();
+                    dlg.ticket = first
+                        .tickets
+                        .iter()
+                        .map(|t| t.trim())
+                        .find(|t| !t.is_empty())
+                        .unwrap_or("")
+                        .to_string();
+                    if let Some(k) = first.envs.first().cloned() {
+                        dlg.env_profile_id = k.account_id.clone();
+                        dlg.env_name = k.env.clone();
+                        if let Some(r) = dlg.bastions.iter().find(|r| r.b.key == k) {
+                            dlg.primary_id = r.b.primary_id.clone();
+                            dlg.secondary_id = r.b.secondary_id.clone();
+                        }
+                    }
+                }
             }
 
             if do_run {
@@ -52777,7 +53037,17 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                     &mut secondary_query,
                                 );
                                 if !self.reveal_if_minimized(&format!("cnu:{}", mode.title())) {
-                                    self.create_user_dialog = Some(CreateUserDialog {
+                                    // The first card opens on the default
+                                    // environment, as the single field did.
+                                    let first_envs = if env.is_empty() {
+                                        Vec::new()
+                                    } else {
+                                        vec![ec2_manager::create_batch::EnvKey {
+                                            account_id: env.clone(),
+                                            env: env_name.clone(),
+                                        }]
+                                    };
+                                    let mut new_dlg = CreateUserDialog {
                                         mode,
                                         username: String::new(),
                                         env_profile_id: env,
@@ -52799,7 +53069,15 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                         secondary_id,
                                         error: None,
                                         focus_top: true,
-                                    });
+                                        users: vec![ec2_manager::create_batch::UserEntry {
+                                            username: String::new(),
+                                            tickets: vec![String::new()],
+                                            envs: first_envs,
+                                        }],
+                                        bastions: Vec::new(),
+                                    };
+                                    self.sync_batch_bastions(&mut new_dlg);
+                                    self.create_user_dialog = Some(new_dlg);
                                 }
                             }
                         }
@@ -73315,6 +73593,31 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             let ps1 = include_str!("../../assets/scripts/send_access_email.ps1");
             assert!(ps1.contains("[string]$Ticket"));
             assert!(ps1.contains("$subject = \"$subject ($Ticket)\""));
+        }
+
+        #[test]
+        fn create_batch_ui_has_cards_tickets_and_env_pickers() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let body = method_body(src, "fn render_create_user_dialog(");
+            assert!(body.contains("\"Add user\""));
+            assert!(body.contains("\"Add ticket\""));
+            assert!(body.contains("cnu_envs_"));
+            assert!(body.contains("\"firstname.lastname\""));
+            // The single-user grid is for Restore / Delete only.
+            let grid = body.find("egui::Grid::new(\"cnu_grid\")").expect("grid");
+            assert!(body[grid.saturating_sub(120)..grid].contains("!batch"));
+            assert!(method_body(src, "fn sync_batch_bastions(").contains("union_envs"));
+        }
+
+        #[test]
+        fn create_batch_ui_bastion_rows_use_per_environment_ids() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let body = method_body(src, "fn render_create_user_dialog(");
+            assert!(body.contains("format!(\"cnu_primary_{"));
+            assert!(body.contains("format!(\"cnu_secondary_{"));
+            assert!(body.contains("sync_batch_bastions(&mut dlg)"));
         }
 
         #[test]
