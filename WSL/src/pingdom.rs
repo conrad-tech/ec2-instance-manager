@@ -263,6 +263,7 @@ pub struct Escalation {
 /// One incident being timed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Watch {
+    label: String,
     owner: String,
     created_at: String,
     deadline_ms: u64,
@@ -307,17 +308,13 @@ impl PingdomState {
         }
         self.seen.insert(alert.id.clone());
 
-        let key = incident_key(alert, markers);
-        if let Some(open) = self.watching.get(&key) {
-            // Another report of an incident already being timed. The first
-            // alert keeps its own deadline: refreshing it here would let a
-            // trickle of duplicates hold the escalation off indefinitely.
-            return Action::AckOnly { owner: open.owner.clone() };
-        }
-
+        // Every alert is its own incident: acknowledged, timed and escalated
+        // on its own. The environment is read only to name it in the log.
+        let label = incident_key(alert, markers).label();
         self.watching.insert(
-            key,
+            IncidentKey::Alert(alert.id.clone()),
             Watch {
+                label,
                 owner: alert.id.clone(),
                 created_at: alert.created_at.clone(),
                 deadline_ms: now_ms.saturating_add(window_ms),
@@ -340,7 +337,7 @@ impl PingdomState {
     /// Marks them, so one incident escalates exactly once.
     pub fn due(&mut self, now_ms: u64) -> Vec<Escalation> {
         let mut out = Vec::new();
-        for (key, w) in self.watching.iter_mut() {
+        for w in self.watching.values_mut() {
             if w.escalated || now_ms < w.deadline_ms {
                 continue;
             }
@@ -348,7 +345,7 @@ impl PingdomState {
             out.push(Escalation {
                 alert_id: w.owner.clone(),
                 created_at: w.created_at.clone(),
-                incident: key.label(),
+                incident: w.label.clone(),
             });
         }
         out
@@ -615,28 +612,28 @@ mod tests {
     }
 
     #[test]
-    fn a_second_alert_in_the_same_environment_is_acknowledged_and_nothing_else() {
+    fn a_second_alert_in_the_same_environment_gets_its_own_timer() {
         let mut s = PingdomState::new();
         s.consider(&alert("a1", "[Pingdom] domain xxx yy PROD"), &[], 0, WINDOW);
         assert_eq!(
             s.consider(&alert("a2", "[Pingdom] other host PROD"), &[], 60_000, WINDOW),
-            Action::AckOnly { owner: "a1".to_string() }
+            Action::AckAndWatch
         );
-        // One incident, still owned by the first alert.
-        assert_eq!(s.watched_alert_ids(), vec!["a1".to_string()]);
+        assert_eq!(s.watching_count(), 2);
     }
 
     #[test]
-    fn a_second_alert_does_not_push_the_first_ones_deadline_out() {
-        // A trickle of duplicates must not extend the window indefinitely
-        // and hold the escalation past the point of being useful.
+    fn each_alert_escalates_on_its_own_deadline() {
         let mut s = PingdomState::new();
         s.consider(&alert("a1", "[Pingdom] domain xxx yy PROD"), &[], 0, WINDOW);
         s.consider(&alert("a2", "[Pingdom] other host PROD"), &[], 9 * 60_000, WINDOW);
 
         let due = s.due(WINDOW + 1);
-        assert_eq!(due.len(), 1, "the first alert's own deadline still governs");
+        assert_eq!(due.len(), 1);
         assert_eq!(due[0].alert_id, "a1");
+        let due = s.due(9 * 60_000 + WINDOW);
+        assert_eq!(due.len(), 1, "a2 follows on its own clock");
+        assert_eq!(due[0].alert_id, "a2");
     }
 
     #[test]
@@ -683,48 +680,27 @@ mod tests {
     }
 
     #[test]
-    fn the_slot_is_held_while_an_escalated_alert_stays_open() {
-        // The escalation has fired and nobody has closed the alert. A
-        // further alert in that environment is acknowledged, not escalated:
-        // the phone is already ringing about it.
-        let mut s = PingdomState::new();
-        s.consider(&alert("a1", "[Pingdom] domain xxx yy PROD"), &[], 0, WINDOW);
-        assert_eq!(s.due(WINDOW).len(), 1);
-
-        assert_eq!(
-            s.consider(&alert("a2", "[Pingdom] other host PROD"), &[], WINDOW + 1_000, WINDOW),
-            Action::AckOnly { owner: "a1".to_string() }
-        );
-        assert!(s.due(WINDOW * 3).is_empty());
-    }
-
-    #[test]
-    fn closing_the_owner_frees_the_environment_for_a_new_incident() {
-        let mut s = PingdomState::new();
-        s.consider(&alert("a1", "[Pingdom] domain xxx yy PROD"), &[], 0, WINDOW);
-        assert_eq!(s.due(WINDOW).len(), 1);
-        s.closed("a1");
-
-        // A fresh outage in the same environment gets a fresh timer.
-        assert_eq!(
-            s.consider(&alert("a2", "[Pingdom] domain xxx yy PROD"), &[], WINDOW + 1_000, WINDOW),
-            Action::AckAndWatch
-        );
-        let due = s.due(WINDOW * 2 + 2_000);
-        assert_eq!(due.len(), 1);
-        assert_eq!(due[0].alert_id, "a2");
-    }
-
-    #[test]
-    fn a_duplicate_closing_does_not_end_the_incident() {
-        // Only the owner's close frees the slot. A duplicate resolving on
-        // its own says nothing about the outage the timer is about.
+    fn closing_one_alert_leaves_the_others_timing() {
         let mut s = PingdomState::new();
         s.consider(&alert("a1", "[Pingdom] domain xxx yy PROD"), &[], 0, WINDOW);
         s.consider(&alert("a2", "[Pingdom] other host PROD"), &[], 1_000, WINDOW);
         s.closed("a2");
 
         assert_eq!(s.watching_count(), 1);
-        assert_eq!(s.due(WINDOW).len(), 1, "a1 still escalates");
+        let due = s.due(WINDOW);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].alert_id, "a1");
+    }
+
+    #[test]
+    fn an_escalated_alert_does_not_stop_a_later_one_escalating() {
+        let mut s = PingdomState::new();
+        s.consider(&alert("a1", "[Pingdom] domain xxx yy PROD"), &[], 0, WINDOW);
+        assert_eq!(s.due(WINDOW).len(), 1);
+        assert_eq!(
+            s.consider(&alert("a2", "[Pingdom] other host PROD"), &[], WINDOW + 1_000, WINDOW),
+            Action::AckAndWatch
+        );
+        assert_eq!(s.due(WINDOW * 2 + 1_000).len(), 1);
     }
 }

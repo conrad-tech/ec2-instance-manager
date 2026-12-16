@@ -1271,6 +1271,12 @@ touches an instance — which is why it is its own module rather than a second
   live pull found two of ten alerts with a templated `App:` tag. Keying an
   incident on a template string would file unrelated outages under one
   environment and suppress all but the first.
+- **CHANGED (2026-12-16): every alert is its own incident.** `PingdomState::consider`
+  keys the watch on the alert id, so each pingdom alert is acknowledged, timed
+  for `watch_mins` and escalated on its own; `Action::AckOnly` is no longer
+  produced. The environment is still read, but only to name the incident in the
+  log. The bullets below about environment-keyed duplicates, slot-holding and
+  "only the owner's close" describe the old rule and are history.
 - **Duplicates are keyed on environment** (`IncidentKey`), upper-cased —
   `MMODAL_ENV` is free text, and the repo already has the scar of treating
   `dev1` and `DEV1` as two things. Several checks failing in one environment
