@@ -538,6 +538,83 @@ pub fn realign_command(name: &str, uid: u32, gid: u32) -> String {
     )
 }
 
+/// A home whose group is a shared one, and the private group it should have.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupFix {
+    pub name: String,
+    /// The user's own new gid: free as a uid and a gid on both bastions.
+    pub gid: u32,
+}
+
+/// True for a name safe to put in a shell command: what `useradd` accepts
+/// for the accounts this app creates.
+fn safe_account_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c == '_')
+        && name.len() <= 32
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '-'))
+}
+
+/// The homes under `/efs/home` that sit on a shared group, each with the
+/// private gid to give it. One fix per user however many boxes report it; the
+/// gid is chosen once, free on both, and never handed out twice.
+pub fn shared_group_fixes(
+    rows: &[Row],
+    primary: &BastionUsers,
+    secondary: &BastionUsers,
+) -> Vec<GroupFix> {
+    let mut p = primary.clone();
+    let mut s = secondary.clone();
+    let mut fixes: Vec<GroupFix> = Vec::new();
+    for row in rows {
+        if !matches!(row.action, Action::SharedGroup { .. })
+            || !safe_account_name(&row.name)
+            || fixes.iter().any(|f| f.name == row.name)
+        {
+            continue;
+        }
+        let gid = choose_shared_id(&p, &s);
+        for t in [&mut p, &mut s] {
+            t.uids_in_use.insert(gid, row.name.clone());
+            t.gids_in_use.insert(gid, row.name.clone());
+        }
+        fixes.push(GroupFix {
+            name: row.name.clone(),
+            gid,
+        });
+    }
+    fixes
+}
+
+/// Marker the account step prints on success. The exit status is not
+/// available to the caller, so the output says whether it worked.
+pub const GROUP_FIX_OK: &str = "__SG_OK__";
+
+/// Run on each bastion: give the user a private group and make it theirs.
+/// Refuses (prints no marker) when a group of that name already exists under a
+/// different gid, since renumbering it could re-own other people's files.
+/// `usermod` refuses while the user has a running process, which also leaves
+/// no marker.
+pub fn group_account_command(fix: &GroupFix) -> String {
+    let (n, g) = (&fix.name, fix.gid);
+    format!(
+        "if getent group {n} >/dev/null 2>&1; then \
+         [ \"$(getent group {n} | cut -d: -f3)\" = \"{g}\" ] || {{ echo \"group {n} exists under another gid\"; exit 0; }}; \
+         else groupadd -g {g} {n}; fi; usermod -g {g} {n} && echo \"__SG_$(echo OK)__\""
+    )
+}
+
+/// Run once (the mount is shared), only after both boxes printed the marker:
+/// the user regroups their own home. Root is squashed on EFS, so it has to run
+/// as the user. Group only, symlinks not followed, nothing outside that home.
+pub fn group_chgrp_command(fix: &GroupFix) -> String {
+    format!(
+        "sudo -n -u {n} chgrp -R -h {g} /efs/home/{n}",
+        n = fix.name,
+        g = fix.gid
+    )
+}
+
 /// Render the plan as the fixed-width report shown in the dialog and the log.
 pub fn render(rows: &[Row]) -> String {
     if rows.is_empty() {
@@ -912,6 +989,31 @@ mod tests {
             assert!(row.action.needs_attention());
             assert!(!row.action.is_repairable(), "a chgrp is not done from here");
         }
+    }
+
+    #[test]
+    fn a_shared_group_home_gets_one_private_gid_free_on_both() {
+        let mut p = users(&[acct("john", 1010, 100)], &[], &[(100, "users")]);
+        p.homes = vec![home("john", 1010, 100)];
+        let s = p.clone();
+        let rows = plan(&p, &s);
+        let fixes = shared_group_fixes(&rows, &p, &s);
+        assert_eq!(fixes.len(), 1, "one per user, not per box: {fixes:?}");
+        assert!(fixes[0].gid > 1010 && fixes[0].gid != 100);
+        let c = group_chgrp_command(&fixes[0]);
+        assert!(c.starts_with("sudo -n -u john chgrp -R -h "));
+        assert!(c.ends_with("/efs/home/john"));
+        assert!(group_account_command(&fixes[0]).contains(
+            "usermod -g"
+        ));
+    }
+
+    #[test]
+    fn an_unsafe_name_is_never_fixed() {
+        let mut p = users(&[acct("a;b", 1010, 100)], &[], &[(100, "users")]);
+        p.homes = vec![home("a;b", 1010, 100)];
+        let rows = plan(&p, &p.clone());
+        assert!(shared_group_fixes(&rows, &p, &p).is_empty());
     }
 
     /// ...but a group merely sitting on the number *because it is misplaced*

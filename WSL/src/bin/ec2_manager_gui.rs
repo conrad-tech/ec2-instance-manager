@@ -1923,6 +1923,15 @@ mod gui {
         syncing: Option<ec2_manager::create_batch::EnvKey>,
         /// Drift the sync phase could not repair, prefixed with the environment.
         notes: Vec<String>,
+        /// Per environment, the tables the sync read when it found nothing to
+        /// repair. A job picks its uid from these instead of reading both
+        /// bastions again; each uid handed out is added so the next differs.
+        /// An environment that needed repairs has no entry and keeps the
+        /// per-job pre-flight.
+        snapshots: std::collections::HashMap<
+            ec2_manager::create_batch::EnvKey,
+            (ec2_manager::user_sync::BastionUsers, ec2_manager::user_sync::BastionUsers),
+        >,
     }
 
     /// An environment as the batch names it: upper-cased, or the account id
@@ -5554,6 +5563,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         report: String,
         /// Set when the create must not proceed.
         error: Option<String>,
+        /// The two tables the number was chosen from, kept so a batch can
+        /// reuse them instead of reading the bastions again.
+        tables: Option<(ec2_manager::user_sync::BastionUsers, ec2_manager::user_sync::BastionUsers)>,
     }
 
     /// Result of a post-run verification worker.
@@ -9431,6 +9443,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             synced: 0,
             attention: Vec::new(),
             report: String::new(),
+            tables: None,
             error: Some(format!(
                 "could not read the {what}'s accounts ({e}). The create was not \
                  started: without both tables there is no number known to be \
@@ -9537,11 +9550,73 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     }
                 }
             }
+            // Homes sitting on a shared group (`users`): give each user a
+            // private group on both boxes, then have the user regroup their own
+            // home once (the mount is shared). Only users with a home under
+            // /efs/home are ever in the plan, and only that home is touched.
+            let mut regrouped = 0usize;
+            for fx in user_sync::shared_group_fixes(&rows, &primary, &secondary) {
+                let acct = user_sync::group_account_command(&fx);
+                let mut ok = true;
+                for (side, ctx, id) in [
+                    ("primary", &primary_ctx, &primary_id),
+                    ("secondary", &secondary_ctx, &secondary_id),
+                ] {
+                    match exec_remote_command(&None, ctx, id, &acct, Duration::from_secs(60)) {
+                        Ok(out) if out.contains(user_sync::GROUP_FIX_OK) => {}
+                        Ok(out) => {
+                            ok = false;
+                            let msg = format!(
+                                "could not give {} its own group {} on the {side}: {}",
+                                fx.name,
+                                fx.gid,
+                                out.trim()
+                            );
+                            report.push_str(&format!("{msg}\n"));
+                            attention.push(msg);
+                        }
+                        Err(e) => {
+                            ok = false;
+                            let msg = format!("could not give {} its own group on the {side}: {e}", fx.name);
+                            report.push_str(&format!("{msg}\n"));
+                            attention.push(msg);
+                        }
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                match exec_remote_command(
+                    &None,
+                    &primary_ctx,
+                    &primary_id,
+                    &user_sync::group_chgrp_command(&fx),
+                    Duration::from_secs(300),
+                ) {
+                    Ok(out) => {
+                        regrouped += 1;
+                        report.push_str(&format!(
+                            "moved {}'s home onto its own group {}\n",
+                            fx.name, fx.gid
+                        ));
+                        if !out.trim().is_empty() {
+                            report.push_str(&format!("  {}\n", out.trim()));
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("could not regroup {}'s home: {e}", fx.name);
+                        report.push_str(&format!("{msg}\n"));
+                        attention.push(msg);
+                    }
+                }
+            }
+            let applied = applied + regrouped;
             synced += applied;
 
             // Only worth looking again when something moved AND something was
             // blocked; otherwise the second read would say the same thing.
-            if pass >= 2 || applied == 0 || !blocked {
+            // A regrouped home is always read again to confirm it took.
+            if pass >= 2 || applied == 0 || (!blocked && regrouped == 0) {
                 break;
             }
             report
@@ -9560,6 +9635,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             attention,
             report,
             error: None,
+            tables: Some((primary, secondary)),
         });
     }
 
@@ -28216,6 +28292,15 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 .default_pos(ctx.content_rect().center())
                 .show(ctx, |ui| {
                     minimize |= minimize_row(ui);
+                    let protected_target =
+                        dlg.mode.is_delete() && is_protected(&dlg.username);
+                    let mut batch_warns: Vec<String> = Vec::new();
+                    // The body scrolls (many users / environments make it tall);
+                    // the Run / Cancel row below stays pinned and visible.
+                    egui::ScrollArea::vertical()
+                        .max_height((ctx.content_rect().height() * 0.7).max(240.0))
+                        .auto_shrink([true, true])
+                        .show(ui, |ui| {
                     if batch {
                         let many = dlg.users.len() > 1;
                         let mut remove_idx: Option<usize> = None;
@@ -28236,6 +28321,10 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                         remove_idx = Some(i);
                                     }
                                 });
+                                // One ticket box per user; there is no Add ticket.
+                                if user.tickets.is_empty() {
+                                    user.tickets.push(String::new());
+                                }
                                 for (t, ticket) in user.tickets.iter_mut().enumerate() {
                                     ui.horizontal(|ui| {
                                         ui.label(if t == 0 {
@@ -28249,9 +28338,6 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                                 .desired_width(200.0),
                                         );
                                     });
-                                }
-                                if ui.button("Add ticket").clicked() {
-                                    user.tickets.push(String::new());
                                 }
                                 ui.horizontal(|ui| {
                                     ui.label("Environments:");
@@ -28446,7 +28532,6 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     ui.add_space(6.0);
 
                     // Create: one pair of dropdowns per ticked environment.
-                    let mut batch_warns: Vec<String> = Vec::new();
                     if batch {
                         let heading_keys: Vec<ec2_manager::create_batch::EnvKey> =
                             dlg.bastions.iter().map(|r| r.b.key.clone()).collect();
@@ -28524,24 +28609,11 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         note_label(ui, egui::Color32::from_rgb(220, 80, 80), warn);
                     }
                     }
-                    let auth_warning: Option<String> = if batch {
-                        batch_warns.first().cloned()
-                    } else {
-                        auth_warning.clone()
-                    };
-                    // A card with no username or no environment cannot run.
-                    let cards_incomplete = batch
-                        && dlg.users.iter().any(|u| {
-                            u.username.trim().is_empty() || u.envs.is_empty()
-                        });
-
                     if let Some(err) = &dlg.error {
                         ui.add_space(6.0);
                         note_label(ui, egui::Color32::from_rgb(220, 80, 80), err);
                     }
 
-                    let protected_target =
-                        dlg.mode.is_delete() && is_protected(&dlg.username);
                     if dlg.mode.is_delete() {
                         ui.add_space(6.0);
                         let confirm_text = if dlg.username.trim().is_empty() {
@@ -28579,6 +28651,17 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         }
                     }
 
+                    });
+                    let auth_warning: Option<String> = if batch {
+                        batch_warns.first().cloned()
+                    } else {
+                        auth_warning.clone()
+                    };
+                    // A card with no username or no environment cannot run.
+                    let cards_incomplete = batch
+                        && dlg.users.iter().any(|u| {
+                            u.username.trim().is_empty() || u.envs.is_empty()
+                        });
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         let run_label = dlg.mode.run_label();
@@ -34112,6 +34195,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 sync_pairs,
                 syncing: None,
                 notes: Vec::new(),
+                snapshots: std::collections::HashMap::new(),
             });
         }
 
@@ -34262,6 +34346,16 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     );
                     continue;
                 }
+                // Nothing needed repairing and nothing is left over: the tables
+                // just read are still the truth, so the jobs for this
+                // environment use them rather than reading the boxes again.
+                if outcome.synced == 0 && outcome.attention.is_empty() {
+                    if let (Some(t), Some(batch)) =
+                        (outcome.tables.clone(), self.create_batch.as_mut())
+                    {
+                        batch.snapshots.insert(key.clone(), t);
+                    }
+                }
                 if !outcome.report.trim().is_empty() {
                     self.log_info(format!("create batch sync {name}: {}", outcome.report));
                 }
@@ -34341,6 +34435,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         synced: 0,
                         attention: Vec::new(),
                         report: String::new(),
+                        tables: None,
                         error: Some("the bastion check ended without an answer".to_string()),
                     });
                     let _ = worker.join();
@@ -34522,6 +34617,38 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             secondary_id: &str,
             extras: CreateExtras,
         ) {
+            // A batch job whose environment the up-front sync found already in
+            // line does not read the bastions a second time: it takes the next
+            // number free in the tables that sync read.
+            let reuse = self.create_batch.as_mut().and_then(|b| {
+                let key = b.current.as_ref()?.key.clone();
+                let (p, s) = b.snapshots.get_mut(&key)?;
+                let uid = ec2_manager::user_sync::choose_shared_id(p, s);
+                for t in [p, s] {
+                    t.uids_in_use.insert(uid, username.to_string());
+                    t.gids_in_use.insert(uid, username.to_string());
+                }
+                Some(uid)
+            });
+            if let Some(uid) = reuse {
+                self.log_info(format!(
+                    "create_new_user: the bastions were checked at the start of this batch \
+                     and nothing changed; creating '{username}' as uid/gid {uid}"
+                ));
+                self.enqueue_user_script(
+                    UserScriptMode::Create,
+                    username,
+                    env,
+                    env_name,
+                    grant_sudo,
+                    true,
+                    primary_id,
+                    secondary_id,
+                    Some(uid),
+                    extras,
+                );
+                return;
+            }
             let ctx = self
                 .profile_inventory_cache
                 .get(env)
@@ -74175,7 +74302,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             let src = &whole[..whole.find("    mod tests {").expect("the test module")];
             let body = method_body(src, "fn render_create_user_dialog(");
             assert!(body.contains("\"Add user\""));
-            assert!(body.contains("\"Add ticket\""));
+            assert!(!body.contains("\"Add ticket\""), "no Add ticket button");
             assert!(body.contains("cnu_envs_"));
             let combo = body.find("cnu_envs_").unwrap();
             assert!(

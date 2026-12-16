@@ -4815,7 +4815,7 @@ twice.
 
 ### Bastion New User: several users in one run
 
-The Create dialog takes **N user cards** — username, tickets (Add ticket) and
+The Create dialog takes **N user cards** — username, one Jira ticket box and
 environment checkboxes — plus a Primary / Secondary bastion dropdown pair for
 each *ticked* environment (`sync_batch_bastions` keeps the pair list equal to
 the union of ticked environments). The pure model is `src/create_batch.rs`:
