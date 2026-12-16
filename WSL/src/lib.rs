@@ -10,6 +10,7 @@ pub mod cassandra_cert;
 pub mod cassandra_flow;
 pub mod config;
 pub mod connection_tabs;
+pub mod create_batch;
 pub mod credentials;
 pub mod custom_alerts;
 pub mod defaults_check;
