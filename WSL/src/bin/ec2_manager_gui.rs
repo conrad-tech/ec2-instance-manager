@@ -1915,6 +1915,25 @@ mod gui {
         total: usize,
         /// Jobs dropped by Cancel queue: not run, and not failures.
         cancelled: usize,
+        /// Bastion pairs still to bring into line before any job starts.
+        sync_pairs: VecDeque<(ec2_manager::create_batch::EnvKey, String, String)>,
+        /// How many pairs the sync phase started with, for the status line.
+        sync_total: usize,
+        /// The environment whose pair is being checked right now.
+        syncing: Option<ec2_manager::create_batch::EnvKey>,
+        /// Drift the sync phase could not repair, prefixed with the environment.
+        notes: Vec<String>,
+    }
+
+    /// An environment as the batch names it: upper-cased, or the account id
+    /// when it has none.
+    fn batch_env_label(key: &ec2_manager::create_batch::EnvKey) -> String {
+        let env = key.env.trim();
+        if env.is_empty() {
+            key.account_id.clone()
+        } else {
+            env.to_uppercase()
+        }
     }
 
     /// The toolbar line while a batch runs: `Creating users: 1/4 - jane.doe @ DEV1`.
@@ -13980,6 +13999,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         /// Create pre-flight worker → UI.
         create_pre_tx: Sender<CreatePreflightOutcome>,
         create_pre_rx: Receiver<CreatePreflightOutcome>,
+        /// Batch sync-phase worker → UI: one outcome per bastion pair.
+        batch_sync_tx: Sender<(ec2_manager::create_batch::EnvKey, CreatePreflightOutcome)>,
+        batch_sync_rx: Receiver<(ec2_manager::create_batch::EnvKey, CreatePreflightOutcome)>,
         /// The create waiting on its pre-flight, if any.
         pending_create: Option<PendingCreate>,
         /// Build-time gate for the destructive Vault IAM Delete entry
@@ -14644,6 +14666,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             let (email_tx, email_rx) = mpsc::channel();
             let (user_sync_tx, user_sync_rx) = mpsc::channel();
             let (create_pre_tx, create_pre_rx) = mpsc::channel();
+            let (batch_sync_tx, batch_sync_rx) = mpsc::channel();
             let (fed_tx, fed_rx) = mpsc::channel();
             let (reaper_probe_tx, reaper_probe_rx) = mpsc::channel();
             let (dry_run_status_tx, dry_run_status_rx) = mpsc::channel();
@@ -15213,6 +15236,8 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 user_sync_rx,
                 create_pre_tx,
                 create_pre_rx,
+                batch_sync_tx,
+                batch_sync_rx,
                 pending_create: None,
                 pending_script_runs: Vec::new(),
                 allow_delete_user: features.allow_delete_user,
@@ -34051,7 +34076,12 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             }
             let _ = self.config.save();
             let total = jobs.len();
-            self.log_info(format!("create batch queued: {total} job(s)"));
+            let sync_pairs: VecDeque<_> =
+                ec2_manager::create_batch::distinct_pairs(&jobs).into();
+            self.log_info(format!(
+                "create batch queued: {total} job(s), {} bastion pair(s) to check first",
+                sync_pairs.len()
+            ));
             self.create_batch = Some(CreateBatch {
                 jobs: jobs.into(),
                 current: None,
@@ -34059,6 +34089,10 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 shared,
                 total,
                 cancelled: 0,
+                sync_total: sync_pairs.len(),
+                sync_pairs,
+                syncing: None,
+                notes: Vec::new(),
             });
         }
 
@@ -34114,6 +34148,13 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         fn advance_create_batch(&mut self) {
             let idle = self.create_user_run.is_none() && self.pending_create.is_none();
             let others_idle = !self.other_scripts_run_in_flight();
+            if self.create_batch.is_none() {
+                return;
+            }
+            // Every bastion pair is brought into line before anyone is created.
+            if self.advance_batch_sync() {
+                return;
+            }
             let Some(batch) = self.create_batch.as_mut() else {
                 return;
             };
@@ -34156,10 +34197,124 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             );
         }
 
+        /// The batch's sync phase: check each distinct bastion pair with the
+        /// create pre-flight (repairing ADD/REALIGN drift) one at a time. True
+        /// while it still owns the queue, so no job starts until every pair
+        /// has answered. A pair that cannot be checked fails its
+        /// environment's jobs; the rest go ahead.
+        fn advance_batch_sync(&mut self) -> bool {
+            use ec2_manager::create_batch::fail_env;
+            let outcomes: Vec<_> = self.batch_sync_rx.try_iter().collect();
+            for (key, outcome) in outcomes {
+                let name = batch_env_label(&key);
+                if let Some(batch) = self.create_batch.as_mut() {
+                    batch.syncing = None;
+                }
+                if let Some(e) = outcome.error {
+                    let failed = match self.create_batch.as_mut() {
+                        Some(batch) => {
+                            let failed = fail_env(
+                                &mut batch.jobs,
+                                &key,
+                                &format!("bastions not in sync: {e}"),
+                            );
+                            let n = failed.len();
+                            batch.results.extend(failed);
+                            n
+                        }
+                        None => 0,
+                    };
+                    self.log_error(format!(
+                        "create batch: bastions for {name} not in sync, {failed} job(s) not run: {e}"
+                    ));
+                    continue;
+                }
+                if !outcome.report.trim().is_empty() {
+                    self.log_info(format!("create batch sync {name}: {}", outcome.report));
+                }
+                if outcome.synced > 0 {
+                    self.log_warn(format!(
+                        "create batch sync {name}: brought the bastions into line first - {} account(s) created or realigned",
+                        outcome.synced
+                    ));
+                }
+                for a in outcome.attention {
+                    let note = format!("{name}: {a}");
+                    self.log_warn(format!("create batch sync: {note}"));
+                    if let Some(batch) = self.create_batch.as_mut() {
+                        batch.notes.push(note);
+                    }
+                }
+            }
+            loop {
+                let idle = self.create_user_run.is_none()
+                    && self.pending_create.is_none()
+                    && !self.other_scripts_run_in_flight();
+                let Some(batch) = self.create_batch.as_mut() else {
+                    return false;
+                };
+                if batch.syncing.is_some() || batch.sync_pairs.is_empty() || !idle {
+                    return batch.syncing.is_some() || !batch.sync_pairs.is_empty();
+                }
+                let (key, pid, sid) = batch.sync_pairs.pop_front().expect("a pair");
+                let n = batch.sync_total - batch.sync_pairs.len();
+                let total = batch.sync_total;
+                let name = batch_env_label(&key);
+                let ctx = self
+                    .profile_inventory_cache
+                    .get(&key.account_id)
+                    .map(|(_, c)| c.clone())
+                    .or_else(|| self.context.clone());
+                let Some(ctx) = ctx else {
+                    let batch = self.create_batch.as_mut().expect("checked above");
+                    let failed = fail_env(&mut batch.jobs, &key, "no AWS context");
+                    let count = failed.len();
+                    batch.results.extend(failed);
+                    self.log_error(format!(
+                        "create batch: no AWS context for {name}, {count} job(s) not run"
+                    ));
+                    continue;
+                };
+                if let Some(batch) = self.create_batch.as_mut() {
+                    batch.syncing = Some(key.clone());
+                }
+                self.log_info(format!(
+                    "create batch: checking that {pid} and {sid} agree about their users ({name})"
+                ));
+                self.set_script_status(
+                    format!("Checking both bastions agree for {name} ({n}/{total})..."),
+                    ScriptState::Running,
+                );
+                let tx = self.batch_sync_tx.clone();
+                let repaint = self.egui_ctx.clone();
+                std::thread::spawn(move || {
+                    let (otx, orx) = mpsc::channel::<CreatePreflightOutcome>();
+                    // Its own thread, so a panic still ends in an answer below.
+                    let worker = std::thread::spawn(move || {
+                        run_create_preflight(ctx.clone(), pid, ctx, sid, otx)
+                    });
+                    let outcome = orx.recv().unwrap_or_else(|_| CreatePreflightOutcome {
+                        uid: None,
+                        synced: 0,
+                        attention: Vec::new(),
+                        report: String::new(),
+                        error: Some("the bastion check ended without an answer".to_string()),
+                    });
+                    let _ = worker.join();
+                    let _ = tx.send((key, outcome));
+                    if let Some(c) = repaint {
+                        c.request_repaint();
+                    }
+                });
+                return true;
+            }
+        }
+
         /// Drop the jobs not yet started; the running one finishes.
         fn cancel_create_batch_queue(&mut self) {
             if let Some(batch) = self.create_batch.as_mut() {
                 let n = batch.jobs.len();
+                batch.sync_pairs.clear();
                 batch.jobs.clear();
                 batch.cancelled += n;
                 self.log_warn(format!("create batch: queue cancelled, {n} job(s) not run"));
@@ -74003,6 +74158,29 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             assert!(enq.contains("\"no AWS context; create not run\""));
             // And the queue can be cancelled from the status line.
             assert!(src.contains("\"Cancel queue\""));
+        }
+
+        #[test]
+        fn the_batch_syncs_every_bastion_pair_before_creating_anyone() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let drive = method_body(src, "fn advance_create_batch(");
+            let sync_at = drive.find("self.advance_batch_sync()").expect("sync phase called");
+            let pop_at = drive.find("jobs.pop_front()").expect("a job is popped");
+            assert!(sync_at < pop_at, "the sync phase runs before any job is popped");
+            let sync = method_body(src, "fn advance_batch_sync(");
+            assert!(sync.contains("run_create_preflight("));
+            assert!(sync.contains("self.batch_sync_rx.try_iter()"));
+            let err_at = sync.find("outcome.error").expect("error branch");
+            assert!(sync[err_at..].contains("fail_env("));
+            assert!(sync.contains("bastions not in sync: {e}"));
+            assert!(sync.contains("no AWS context"));
+            assert!(sync.contains("Checking both bastions agree for"));
+            assert!(sync.contains("self.other_scripts_run_in_flight()"));
+            let start = method_body(src, "fn start_create_batch(");
+            assert!(start.contains("distinct_pairs("));
+            let cancel = method_body(src, "fn cancel_create_batch_queue(");
+            assert!(cancel.contains("sync_pairs.clear()"));
         }
 
         #[test]

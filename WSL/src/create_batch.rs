@@ -141,6 +141,44 @@ pub fn expand_jobs(users: &[UserEntry], bastions: &[EnvBastions]) -> Vec<BatchJo
     jobs
 }
 
+/// One entry per distinct (environment, primary, secondary), first-seen
+/// order: the bastion pairs to bring into line before anyone is created.
+pub fn distinct_pairs(jobs: &[BatchJob]) -> Vec<(EnvKey, String, String)> {
+    let mut out: Vec<(EnvKey, String, String)> = Vec::new();
+    for j in jobs {
+        let pair = (j.key.clone(), j.primary_id.clone(), j.secondary_id.clone());
+        if !out.contains(&pair) {
+            out.push(pair);
+        }
+    }
+    out
+}
+
+/// Remove every queued job for `key`, returning one failed result per job
+/// (queue order). Other environments' jobs keep their order.
+pub fn fail_env(
+    jobs: &mut std::collections::VecDeque<BatchJob>,
+    key: &EnvKey,
+    reason: &str,
+) -> Vec<JobResult> {
+    let mut failed = Vec::new();
+    jobs.retain(|j| {
+        if &j.key == key {
+            failed.push(JobResult {
+                username: j.username.clone(),
+                key: j.key.clone(),
+                ok: false,
+                message: reason.to_string(),
+                details: None,
+            });
+            false
+        } else {
+            true
+        }
+    });
+    failed
+}
+
 /// Report lines, headline first, then failures, then successes (each in queue order).
 pub fn order_report(results: &[JobResult]) -> Vec<(String, Tone)> {
     let failed = results.iter().filter(|r| !r.ok).count();
@@ -293,6 +331,66 @@ mod tests {
         assert_eq!(out[2], ("FAILED  d @ QA: msg".to_string(), Tone::Bad));
         assert_eq!(out[3], ("OK      a @ DEV1".to_string(), Tone::Plain));
         assert_eq!(out[4], ("OK      c @ QA".to_string(), Tone::Plain));
+    }
+
+    fn job(u: &str, key: EnvKey, p: &str, s: &str) -> BatchJob {
+        BatchJob {
+            username: u.into(),
+            tickets: vec![],
+            key,
+            primary_id: p.into(),
+            secondary_id: s.into(),
+        }
+    }
+
+    #[test]
+    fn distinct_pairs_collapses_shared_env_and_bastions() {
+        let jobs = vec![
+            job("a", k("A", "DEV1"), "p1", "s1"),
+            job("b", k("A", "DEV1"), "p1", "s1"),
+            job("c", k("B", "QA"), "p2", "s2"),
+        ];
+        assert_eq!(
+            distinct_pairs(&jobs),
+            vec![
+                (k("A", "DEV1"), "p1".to_string(), "s1".to_string()),
+                (k("B", "QA"), "p2".to_string(), "s2".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn distinct_pairs_keeps_one_env_with_two_bastion_pairs() {
+        let jobs = vec![
+            job("a", k("A", "DEV1"), "p1", "s1"),
+            job("b", k("A", "DEV1"), "p9", "s1"),
+        ];
+        assert_eq!(distinct_pairs(&jobs).len(), 2);
+    }
+
+    #[test]
+    fn fail_env_removes_only_that_env_and_reports_each() {
+        let mut q: std::collections::VecDeque<BatchJob> = vec![
+            job("a", k("A", "DEV1"), "p1", "s1"),
+            job("b", k("B", "QA"), "p2", "s2"),
+            job("c", k("A", "DEV1"), "p1", "s1"),
+            job("d", k("B", "QA"), "p2", "s2"),
+        ]
+        .into();
+        let out = fail_env(&mut q, &k("A", "DEV1"), "bastions not in sync: boom");
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].username, "a");
+        assert_eq!(out[1].username, "c");
+        for r in &out {
+            assert!(!r.ok);
+            assert!(r.message.contains("bastions not in sync: boom"));
+            assert_eq!(r.key, k("A", "DEV1"));
+            assert!(r.details.is_none());
+        }
+        let left: Vec<&str> = q.iter().map(|j| j.username.as_str()).collect();
+        assert_eq!(left, vec!["b", "d"]);
+        assert!(fail_env(&mut q, &k("Z", "NONE"), "x").is_empty());
+        assert_eq!(q.len(), 2);
     }
 
     #[test]
