@@ -1928,12 +1928,7 @@ mod gui {
     /// An environment as the batch names it: upper-cased, or the account id
     /// when it has none.
     fn batch_env_label(key: &ec2_manager::create_batch::EnvKey) -> String {
-        let env = key.env.trim();
-        if env.is_empty() {
-            key.account_id.clone()
-        } else {
-            env.to_uppercase()
-        }
+        ec2_manager::create_batch::env_label(key)
     }
 
     /// The toolbar line while a batch runs: `Creating users: 1/4 - jane.doe @ DEV1`.
@@ -1944,12 +1939,7 @@ mod gui {
         user: &str,
         key: &ec2_manager::create_batch::EnvKey,
     ) -> String {
-        let env = key.env.trim();
-        let where_ = if env.is_empty() {
-            key.account_id.clone()
-        } else {
-            env.to_uppercase()
-        };
+        let where_ = batch_env_label(key);
         format!("Creating users: {done}/{total} - {user} @ {where_}")
     }
 
@@ -28458,9 +28448,14 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     // Create: one pair of dropdowns per ticked environment.
                     let mut batch_warns: Vec<String> = Vec::new();
                     if batch {
+                        let heading_keys: Vec<ec2_manager::create_batch::EnvKey> =
+                            dlg.bastions.iter().map(|r| r.b.key.clone()).collect();
                         for (n, row) in dlg.bastions.iter_mut().enumerate() {
                             ui.add_space(6.0);
-                            ui.strong(row.b.key.env.to_uppercase());
+                            ui.strong(ec2_manager::create_batch::bastion_heading(
+                                &row.b.key,
+                                &heading_keys,
+                            ));
                             let empty: Vec<(String, String)> = Vec::new();
                             let inst = batch_instances.get(n).unwrap_or(&empty);
                             Self::bastion_combo_ui(
@@ -28664,6 +28659,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 self.create_user_dialog = Some(dlg);
                 return;
             }
+            // A one-job create sends every ticket in the email subject; the
+            // Jira check (below) still uses the first.
+            let mut job_ticket_subject: Option<String> = None;
             if do_run && dlg.mode == UserScriptMode::Create {
                 let bastions: Vec<ec2_manager::create_batch::EnvBastions> =
                     dlg.bastions.iter().map(|r| r.b.clone()).collect();
@@ -28694,6 +28692,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 if let Some(job) = jobs.into_iter().next() {
                     dlg.username = job.username.clone();
                     dlg.ticket = job.tickets.first().cloned().unwrap_or_default();
+                    job_ticket_subject = Some(job.ticket_subject());
                     dlg.env_profile_id = job.key.account_id.clone();
                     dlg.env_name = job.key.env.clone();
                     dlg.primary_id = job.primary_id.clone();
@@ -28876,7 +28875,13 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 }
                 let extras = CreateExtras {
                     send_email: dlg.send_email,
-                    ticket: if dlg.mode.is_delete() { String::new() } else { dlg.ticket.clone() },
+                    ticket: if dlg.mode.is_delete() {
+                        String::new()
+                    } else if let Some(subject) = job_ticket_subject {
+                        subject
+                    } else {
+                        dlg.ticket.clone()
+                    },
                     own_pem_b64,
                 };
                 // Remember the selection for next time, per environment.
@@ -29088,6 +29093,20 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                         if let Some(row) = target {
                             dlg.env_profile_id = row.account_id.clone();
                             dlg.env_name = row.env.clone();
+                            if dlg.mode == UserScriptMode::Create {
+                                // Create runs from the user card, which would
+                                // otherwise put the old environment back (and
+                                // the ack would never match): move the card,
+                                // and let its bastion row follow.
+                                let key = ec2_manager::create_batch::EnvKey {
+                                    account_id: row.account_id.clone(),
+                                    env: row.env.clone(),
+                                };
+                                if let Some(card) = dlg.users.first_mut() {
+                                    card.envs = vec![key];
+                                }
+                                self.sync_batch_bastions(&mut dlg);
+                            }
                             // The old environment's bastions do not apply.
                             let (account, env) = (dlg.env_profile_id.clone(), dlg.env_name.clone());
                             self.load_bastion_pair(
@@ -34114,7 +34133,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             let line = format!(
                 "create batch: {} @ {}: {}",
                 job.username,
-                if job.key.env.trim().is_empty() { &job.key.account_id } else { &job.key.env },
+                batch_env_label(&job.key),
                 message
             );
             batch.results.push(ec2_manager::create_batch::JobResult {
@@ -34161,6 +34180,8 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             if batch.current.is_some() {
                 if idle {
                     self.record_batch_result(false, "ended without a report", None);
+                } else if self.batch_job_tabs_closed() {
+                    self.drop_batch_job_with_closed_tabs();
                 }
                 return;
             }
@@ -34330,6 +34351,48 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 });
                 return true;
             }
+        }
+
+        /// True when the running batch job's create is still waiting on a
+        /// terminal tab (the primary's steps, then the secondary's) and every
+        /// such tab has been closed. Its worker then ends without a report,
+        /// so nothing would ever finish the job. Verification needs no tab.
+        fn batch_job_tabs_closed(&self) -> bool {
+            if self.create_batch.as_ref().is_none_or(|b| b.current.is_none()) {
+                return false;
+            }
+            let Some(run) = self.create_user_run.as_ref() else {
+                return false;
+            };
+            if run.verify_started {
+                return false;
+            }
+            let mut waiting: Vec<u64> = Vec::new();
+            if !run.primary_done {
+                waiting.push(run.primary_tab);
+            } else if !run.secondary_done {
+                // Not opened yet: the secondary is still being started.
+                if let Some(t) = run.secondary_tab {
+                    waiting.push(t);
+                }
+            }
+            let open: Vec<u64> = self.connections.tabs().iter().map(|c| c.id).collect();
+            ec2_manager::create_batch::run_tabs_gone(&waiting, &open)
+        }
+
+        /// A batch job whose terminal tab was closed mid-run: tear its run
+        /// down the way a dead primary session is (the run and its queued
+        /// steps), and record it failed, so the queue moves on.
+        fn drop_batch_job_with_closed_tabs(&mut self) {
+            if let Some(run) = self.create_user_run.take() {
+                let tabs = [Some(run.primary_tab), run.secondary_tab];
+                self.pending_script_runs.retain(|r| !tabs.contains(&Some(r.tab_id)));
+            }
+            self.record_batch_result(
+                false,
+                "its terminal tab was closed before it finished",
+                None,
+            );
         }
 
         /// Drop the jobs not yet started; the running one finishes.
@@ -35441,6 +35504,11 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     }
                     EmailStatus::Sending => {}
                 }
+                // While a multi-user create runs, every status is a batch
+                // job's, and the open popup (if any) is not that job's: log only.
+                if self.create_batch.is_some() {
+                    continue;
+                }
                 if let Some(popup) = &mut self.script_result_popup {
                     popup.email_status = Some(status);
                 }
@@ -35544,6 +35612,13 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                     );
                                 }
                             }
+                            // A batch job's result is captured, not shown: the
+                            // popup open now (if any) belongs to someone else,
+                            // and must not take this job's email state.
+                            let captured = self
+                                .create_batch
+                                .as_ref()
+                                .is_some_and(|b| b.current.is_some());
                             self.show_script_result(
                                 if restored { "Access Restored" } else { "User Created" },
                                 msg,
@@ -35551,7 +35626,14 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                 pem_path,
                                 None,
                             );
-                            if let Some(popup) = &mut self.script_result_popup {
+                            // The email (if any) was still started above; for a
+                            // batch job its outcome reaches the log only.
+                            let popup = if captured {
+                                None
+                            } else {
+                                self.script_result_popup.as_mut()
+                            };
+                            if let Some(popup) = popup {
                                 popup.email_cmd = email_cmd;
                                 popup.email_job = email_job;
                                 if auto_email {
@@ -74281,6 +74363,84 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             assert!(body.contains("format!(\"cnu_primary_{"));
             assert!(body.contains("format!(\"cnu_secondary_{"));
             assert!(body.contains("sync_batch_bastions(&mut dlg)"));
+        }
+
+        /// A batch job's `Created` result is captured, not shown, so the
+        /// popup open at that moment is somebody else's and must not take
+        /// this job's email command or status. The email still starts.
+        #[test]
+        fn batch_create_batch_job_email_never_lands_on_another_popup() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let created = src
+                .find("if restored { \"Access Restored\" } else { \"User Created\" },")
+                .expect("the Created arm");
+            let before = &src[..created];
+            let arm = &before[before.rfind("let mut auto_email = false;").expect("auto email")..];
+            let cap = arm
+                .find(".is_some_and(|b| b.current.is_some())")
+                .expect("capture computed before show_script_result");
+            let show = arm.find("self.show_script_result(").expect("show");
+            assert!(arm.find("start_access_email(").expect("auto email starts") < cap);
+            assert!(cap < show, "capture must be read before show_script_result takes the job");
+            let after = &src[created..created + 900];
+            assert!(after.contains("let popup = if captured {\n                                None"));
+            // The email results channel leaves the popup alone during a batch.
+            let rx = &src[src.find("while let Ok(status) = self.email_rx.try_recv()").expect("rx")..];
+            let rx = &rx[..rx.find("// Verification results.").expect("end")];
+            let skip = rx.find("if self.create_batch.is_some() {\n                    continue;").expect("skip");
+            assert!(skip < rx.find("popup.email_status = Some(status)").expect("write"));
+        }
+
+        /// "Run on <hinted env>" in Create mode moves the user card, or the
+        /// one-job path puts the old environment back and asks again forever.
+        #[test]
+        fn batch_pem_prompt_moves_the_create_card_to_the_hinted_env() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let body = method_body(src, "fn render_pem_env_prompt(");
+            let create = body.find("if dlg.mode == UserScriptMode::Create {").expect("create arm");
+            let card = body.find("card.envs = vec![key];").expect("card moved");
+            let sync = body.find("self.sync_batch_bastions(&mut dlg);").expect("rows follow");
+            let ack = body.find("dlg.pem_env_ack = Some((").expect("ack");
+            assert!(create < card && card < sync && sync < ack);
+        }
+
+        /// A batch job whose tab was closed mid-run would hold the batch
+        /// (and every other Scripts run) for ever: it is torn down and failed.
+        #[test]
+        fn batch_job_with_closed_tabs_is_failed_not_waited_on() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let drive = method_body(src, "fn advance_create_batch(");
+            assert!(drive.contains("} else if self.batch_job_tabs_closed() {"));
+            assert!(drive.contains("self.drop_batch_job_with_closed_tabs();"));
+            let check = method_body(src, "fn batch_job_tabs_closed(");
+            // Only inside a batch: single-user runs are unchanged.
+            assert!(check.contains("is_none_or(|b| b.current.is_none())"));
+            assert!(check.contains("if run.verify_started {"));
+            assert!(check.contains("run_tabs_gone(&waiting, &open)"));
+            assert!(check.contains("self.connections.tabs()"));
+            let drop = method_body(src, "fn drop_batch_job_with_closed_tabs(");
+            let take = drop.find("self.create_user_run.take()").expect("run torn down");
+            let retain = drop.find("self.pending_script_runs.retain(").expect("steps dropped");
+            let rec = drop.find("its terminal tab was closed before it finished").expect("failed");
+            assert!(take < retain && retain < rec);
+        }
+
+        /// A one-job create sends every ticket in the email subject; the Jira
+        /// check keeps using the first.
+        #[test]
+        fn batch_single_job_email_subject_carries_every_ticket() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let body = method_body(src, "fn render_create_user_dialog(");
+            assert!(body.contains("dlg.ticket = job.tickets.first().cloned().unwrap_or_default();"));
+            assert!(body.contains("job_ticket_subject = Some(job.ticket_subject());"));
+            assert!(body.contains("} else if let Some(subject) = job_ticket_subject {"));
+            // The bastion heading names the account when two rows share an env.
+            assert!(body.contains("create_batch::bastion_heading("));
+            assert!(!body.contains("ui.strong(row.b.key.env.to_uppercase())"));
         }
 
         #[test]

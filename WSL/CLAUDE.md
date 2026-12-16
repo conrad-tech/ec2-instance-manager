@@ -4840,7 +4840,21 @@ the union of ticked environments). The pure model is `src/create_batch.rs`:
   refuse while a batch runs. **Cancel queue** drops the queued jobs; the
   running job and a running sync still finish.
 - **The summary** (`finish_create_batch`) lists **FAILED jobs first, in red**,
-  then successes; the title is red `Users Created - N FAILED` when any failed.
+  then successes; when any failed the title reads `Users Created - N FAILED`
+  and the headline line is red (an egui window title is not coloured). A
+  queue cut short says `N of M created`, counting the cancelled jobs, and a
+  batch cancelled before any job reported (during the sync phase, say) says
+  **`No users created`** as a failure, never a green "All 0 created".
+- **A job whose terminal tab is closed mid-run is failed, not waited on.**
+  Its worker ends without a report, so `batch_job_tabs_closed` /
+  `drop_batch_job_with_closed_tabs` drop the run and its queued steps and
+  record it failed; otherwise the batch, and every other Scripts run behind
+  it, would wait until restart. Single-user runs are unchanged.
+- **A batch job's email never touches an open popup.** Its result is
+  captured, so whatever popup is open belongs to someone else; the email
+  still starts and its outcome goes to the log only.
+- **Closing the app mid-batch drops the queue and the summary silently.**
+  Accounts already made stay made; nothing records the rest.
 
 Limits, accepted deliberately: an own PEM is offered only for a single job;
 the Jira ticket-vs-person check runs only for one user in one environment

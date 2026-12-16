@@ -63,6 +63,36 @@ pub fn valid_username(name: &str) -> bool {
     chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '-'))
 }
 
+/// An environment as the batch names it: upper-cased, or the account id
+/// when it has none (a whole-account row).
+pub fn env_label(key: &EnvKey) -> String {
+    let env = key.env.trim();
+    if env.is_empty() {
+        key.account_id.clone()
+    } else {
+        env.to_uppercase()
+    }
+}
+
+/// The heading over an environment's bastion pair: its label, plus the
+/// account id when another row in `all` has the same label.
+pub fn bastion_heading(key: &EnvKey, all: &[EnvKey]) -> String {
+    let label = env_label(key);
+    let shared = all.iter().any(|o| o != key && env_label(o) == label);
+    if shared {
+        format!("{label} ({})", key.account_id)
+    } else {
+        label
+    }
+}
+
+/// True when a run is waiting on terminal tabs and every one of them has
+/// been closed: nothing can finish it any more. Empty `run_tabs` (nothing
+/// waited on, e.g. verifying) is never "gone".
+pub fn run_tabs_gone(run_tabs: &[u64], open_tabs: &[u64]) -> bool {
+    !run_tabs.is_empty() && run_tabs.iter().all(|t| !open_tabs.contains(t))
+}
+
 /// Every environment any user selected, first-seen order, no repeats.
 pub fn union_envs(users: &[UserEntry]) -> Vec<EnvKey> {
     let mut out: Vec<EnvKey> = Vec::new();
@@ -108,11 +138,18 @@ pub fn validate(users: &[UserEntry], bastions: &[EnvBastions]) -> Result<(), Str
     }
     for key in union_envs(users) {
         match bastions.iter().find(|b| b.key == key) {
-            Some(b) if !b.primary_id.trim().is_empty() && !b.secondary_id.trim().is_empty() => {}
+            Some(b) if !b.primary_id.trim().is_empty() && !b.secondary_id.trim().is_empty() => {
+                if b.primary_id.trim() == b.secondary_id.trim() {
+                    return Err(format!(
+                        "{}: the primary and secondary bastion must be different.",
+                        env_label(&key)
+                    ));
+                }
+            }
             _ => {
                 return Err(format!(
                     "Environment {} needs both a primary and a secondary bastion.",
-                    key.env
+                    env_label(&key)
                 ))
             }
         }
@@ -126,7 +163,13 @@ pub fn expand_jobs(users: &[UserEntry], bastions: &[EnvBastions]) -> Vec<BatchJo
     let mut jobs = Vec::new();
     for u in users {
         let tickets = normalized_tickets(u);
+        let mut done: Vec<&EnvKey> = Vec::new();
         for key in &u.envs {
+            // The same environment ticked twice is one job, not two.
+            if done.contains(&key) {
+                continue;
+            }
+            done.push(key);
             if let Some(b) = bastions.iter().find(|b| &b.key == key) {
                 jobs.push(BatchJob {
                     username: u.username.trim().to_string(),
@@ -181,21 +224,36 @@ pub fn fail_env(
 
 /// Report lines, headline first, then failures, then successes (each in queue order).
 pub fn order_report(results: &[JobResult]) -> Vec<(String, Tone)> {
+    order_report_cancelled(results, 0)
+}
+
+/// `order_report`, with `cancelled` jobs counted against the total: a
+/// batch cut short says `2 of 5 created`, never `All 2 created`, and one
+/// that created nobody says so.
+fn order_report_cancelled(results: &[JobResult], cancelled: usize) -> Vec<(String, Tone)> {
     let failed = results.iter().filter(|r| !r.ok).count();
     let mut out = Vec::with_capacity(results.len() + 1);
     out.push(if failed > 0 {
         (format!("{failed} of {} failed", results.len()), Tone::Bad)
+    } else if results.is_empty() {
+        let why = if cancelled > 0 { " (queue cancelled)" } else { "" };
+        (format!("No users created{why}"), Tone::Bad)
+    } else if cancelled > 0 {
+        (
+            format!("{} of {} created", results.len(), results.len() + cancelled),
+            Tone::Warn,
+        )
     } else {
         (format!("All {} created", results.len()), Tone::Good)
     });
     for r in results.iter().filter(|r| !r.ok) {
         out.push((
-            format!("FAILED  {} @ {}: {}", r.username, r.key.env, r.message),
+            format!("FAILED  {} @ {}: {}", r.username, env_label(&r.key), r.message),
             Tone::Bad,
         ));
     }
     for r in results.iter().filter(|r| r.ok) {
-        out.push((format!("OK      {} @ {}", r.username, r.key.env), Tone::Plain));
+        out.push((format!("OK      {} @ {}", r.username, env_label(&r.key)), Tone::Plain));
     }
     out
 }
@@ -210,12 +268,17 @@ pub fn batch_summary(
     notes: &[String],
 ) -> (String, bool, Vec<(String, Tone)>, Option<String>) {
     let failed = results.iter().filter(|r| !r.ok).count();
-    let title = if failed == 0 {
+    // Nothing ran (cancelled during the sync phase or before the first
+    // job): not a success, however empty the failure list is.
+    let nothing = results.is_empty();
+    let title = if nothing {
+        "No users created".to_string()
+    } else if failed == 0 {
         "Users Created".to_string()
     } else {
         format!("Users Created - {failed} FAILED")
     };
-    let mut lines = order_report(results);
+    let mut lines = order_report_cancelled(results, cancelled);
     if cancelled > 0 {
         lines.push((format!("{cancelled} not run (queue cancelled)"), Tone::Plain));
     }
@@ -233,16 +296,11 @@ pub fn batch_summary(
             if d.is_empty() {
                 return None;
             }
-            let env = if r.key.env.trim().is_empty() {
-                r.key.account_id.clone()
-            } else {
-                r.key.env.trim().to_uppercase()
-            };
-            Some(format!("== {} @ {} ==\n{}", r.username, env, d))
+            Some(format!("== {} @ {} ==\n{}", r.username, env_label(&r.key), d))
         })
         .collect();
     let details = if blocks.is_empty() { None } else { Some(blocks.join("\n\n")) };
-    (title, failed == 0, lines, details)
+    (title, failed == 0 && !nothing, lines, details)
 }
 
 #[cfg(test)]
@@ -476,11 +534,95 @@ mod tests {
         assert_eq!(title, "Users Created");
         assert!(ok);
         assert!(details.is_none());
-        assert_eq!(lines[0], ("All 1 created".to_string(), Tone::Good));
+        assert_eq!(lines[0], ("1 of 3 created".to_string(), Tone::Warn));
         assert_eq!(lines[2], ("2 not run (queue cancelled)".to_string(), Tone::Plain));
         assert_eq!(lines[3], ("Left unrepaired:".to_string(), Tone::Warn));
         assert_eq!(lines[4], ("DEV1: SHARED-ID 1011".to_string(), Tone::Warn));
         assert_eq!(lines.len(), 5);
+    }
+
+    #[test]
+    fn summary_empty_after_cancel_is_not_a_success() {
+        let (title, ok, lines, details) = batch_summary(&[], 3, &[]);
+        assert_eq!(title, "No users created");
+        assert!(!ok);
+        assert!(details.is_none());
+        assert_eq!(lines[0], ("No users created (queue cancelled)".to_string(), Tone::Bad));
+        assert!(!lines.iter().any(|(t, _)| t.starts_with("All ")));
+    }
+
+    #[test]
+    fn summary_empty_without_cancel_is_not_a_success() {
+        let (title, ok, lines, _) = batch_summary(&[], 0, &[]);
+        assert_eq!(title, "No users created");
+        assert!(!ok);
+        assert_eq!(lines[0].1, Tone::Bad);
+    }
+
+    #[test]
+    fn summary_some_ok_then_cancelled_counts_against_the_total() {
+        let r = vec![res("a", k("A", "DEV1"), true), res("b", k("A", "DEV1"), true)];
+        let (title, ok, lines, _) = batch_summary(&r, 3, &[]);
+        assert_eq!(title, "Users Created");
+        assert!(ok);
+        assert_eq!(lines[0], ("2 of 5 created".to_string(), Tone::Warn));
+        assert!(lines.contains(&("3 not run (queue cancelled)".to_string(), Tone::Plain)));
+    }
+
+    #[test]
+    fn summary_failures_still_lead_when_some_were_cancelled() {
+        let r = vec![res("a", k("A", "DEV1"), true), res("b", k("A", "DEV1"), false)];
+        let (title, ok, lines, _) = batch_summary(&r, 1, &[]);
+        assert_eq!(title, "Users Created - 1 FAILED");
+        assert!(!ok);
+        assert_eq!(lines[0], ("1 of 2 failed".to_string(), Tone::Bad));
+        assert_eq!(lines[1].1, Tone::Bad);
+    }
+
+    #[test]
+    fn validate_refuses_the_same_bastion_twice_naming_the_env() {
+        let (u, _) = good();
+        let b = vec![bast(k("A", "DEV1"), "i-1", " i-1 ")];
+        let e = validate(&u, &b).unwrap_err();
+        assert!(e.contains("DEV1") && e.contains("different"), "{e}");
+    }
+
+    #[test]
+    fn expand_and_union_drop_a_repeated_env_for_one_user() {
+        let u = vec![user("jane", &[], vec![k("A", "DEV1"), k("A", "DEV1")])];
+        let b = vec![bast(k("A", "DEV1"), "i-1", "i-2")];
+        assert!(validate(&u, &b).is_ok());
+        assert_eq!(expand_jobs(&u, &b).len(), 1);
+        assert_eq!(union_envs(&u).len(), 1);
+    }
+
+    #[test]
+    fn env_label_uppercases_or_names_the_account() {
+        assert_eq!(env_label(&k("123", " dev1 ")), "DEV1");
+        assert_eq!(env_label(&k("123", "  ")), "123");
+        let r = vec![res("jane", k("123", ""), true)];
+        assert_eq!(order_report(&r)[1].0, "OK      jane @ 123");
+        let r = vec![res("jane", k("123", "qa"), false)];
+        assert_eq!(order_report(&r)[1].0, "FAILED  jane @ QA: msg");
+    }
+
+    #[test]
+    fn bastion_heading_names_the_account_only_when_envs_collide() {
+        let keys = vec![k("111", "dev1"), k("222", "DEV1"), k("333", "QA"), k("444", "")];
+        assert_eq!(bastion_heading(&keys[0], &keys), "DEV1 (111)");
+        assert_eq!(bastion_heading(&keys[1], &keys), "DEV1 (222)");
+        assert_eq!(bastion_heading(&keys[2], &keys), "QA");
+        assert_eq!(bastion_heading(&keys[3], &keys), "444");
+    }
+
+    #[test]
+    fn run_tabs_gone_only_when_every_waited_tab_closed() {
+        assert!(run_tabs_gone(&[5], &[1, 2]));
+        assert!(run_tabs_gone(&[5, 6], &[]));
+        assert!(!run_tabs_gone(&[5, 6], &[6]));
+        assert!(!run_tabs_gone(&[5], &[5]));
+        // Nothing waited on (e.g. verifying): never "gone".
+        assert!(!run_tabs_gone(&[], &[]));
     }
 
     #[test]
