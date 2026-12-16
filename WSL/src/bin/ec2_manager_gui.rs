@@ -28629,6 +28629,16 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 self.create_user_dialog = Some(dlg);
                 return;
             }
+            if do_run
+                && dlg.mode == UserScriptMode::Create
+                && (self.create_user_run.is_some()
+                    || self.pending_create.is_some()
+                    || self.other_scripts_run_in_flight())
+            {
+                dlg.error = Some("Another Scripts run is still in progress.".to_string());
+                self.create_user_dialog = Some(dlg);
+                return;
+            }
             if do_run && dlg.mode == UserScriptMode::Create {
                 let bastions: Vec<ec2_manager::create_batch::EnvBastions> =
                     dlg.bastions.iter().map(|r| r.b.clone()).collect();
@@ -34020,6 +34030,17 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 self.log_error("create batch refused: a multi-user create is already running");
                 return;
             }
+            if self.create_user_run.is_some()
+                || self.pending_create.is_some()
+                || self.other_scripts_run_in_flight()
+            {
+                self.log_error("create batch refused: another Scripts run is still in progress");
+                self.set_script_status(
+                    "Another Scripts run is still in progress.".to_string(),
+                    ScriptState::Failed,
+                );
+                return;
+            }
             for job in &jobs {
                 self.config.set_bastion_selection(
                     &job.key.account_id,
@@ -34077,11 +34098,22 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             true
         }
 
+        /// True while any other Scripts run holds the terminals: a batch job
+        /// must not start then, or that run's ending is taken for the job's.
+        fn other_scripts_run_in_flight(&self) -> bool {
+            self.vault_health_run.is_some()
+                || self.vault_iam_run.is_some()
+                || self.pending_delete.is_some()
+                || self.agent_rem_node_run.is_some()
+                || !self.pending_script_runs.is_empty()
+        }
+
         /// Run the batch one job at a time, every frame: record a job that
         /// ended with no report, start the next once nothing is running, and
         /// finish when the queue is empty.
         fn advance_create_batch(&mut self) {
             let idle = self.create_user_run.is_none() && self.pending_create.is_none();
+            let others_idle = !self.other_scripts_run_in_flight();
             let Some(batch) = self.create_batch.as_mut() else {
                 return;
             };
@@ -34091,7 +34123,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 }
                 return;
             }
-            if !idle {
+            if !(idle && others_idle) {
                 return;
             }
             let Some(job) = batch.jobs.pop_front() else {
@@ -34546,6 +34578,11 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     self.log_error(format!(
                         "{action}: could not open primary bastion {primary_id}"
                     ));
+                    self.record_batch_result(
+                        false,
+                        &format!("could not open primary bastion {primary_id}"),
+                        None,
+                    );
                     None
                 }
             };
@@ -34614,6 +34651,12 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     self.log_error(format!(
                         "{action}: no AWS context; skipping post-run verification"
                     ));
+                    // A batch job must not leave its steps typing while the
+                    // next job starts: drop them and record the failure.
+                    if self.create_batch.as_ref().is_some_and(|b| b.current.is_some()) {
+                        self.pending_script_runs.retain(|r| r.tab_id != primary_tab);
+                        self.record_batch_result(false, "no AWS context; create not run", None);
+                    }
                 }
             } else {
                 self.create_user_run = None;
@@ -73935,6 +73978,29 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             ] {
                 assert!(method_body(src, f).contains("self.create_batch.is_some()"), "{f}");
             }
+            // A job starts only once every other Scripts run is idle too.
+            assert!(drive.contains("let others_idle = !self.other_scripts_run_in_flight();"));
+            assert!(drive.contains("if !(idle && others_idle)"));
+            let others = method_body(src, "fn other_scripts_run_in_flight(");
+            for f in [
+                "vault_health_run.is_some()",
+                "vault_iam_run.is_some()",
+                "pending_delete.is_some()",
+                "agent_rem_node_run.is_some()",
+                "!self.pending_script_runs.is_empty()",
+            ] {
+                assert!(others.contains(f), "{f}");
+            }
+            assert!(dlg.contains("Another Scripts run is still in progress."));
+            assert!(dlg.contains("|| self.other_scripts_run_in_flight())"));
+            let start = method_body(src, "fn start_create_batch(");
+            assert!(start.contains("self.other_scripts_run_in_flight()"));
+            assert!(start.contains("Another Scripts run is still in progress."));
+            // enqueue's silent failures report to the batch.
+            let enq = method_body(src, "fn enqueue_user_script(");
+            assert!(enq.contains("&format!(\"could not open primary bastion {primary_id}\")"));
+            assert!(enq.contains("self.pending_script_runs.retain(|r| r.tab_id != primary_tab);"));
+            assert!(enq.contains("\"no AWS context; create not run\""));
             // And the queue can be cancelled from the status line.
             assert!(src.contains("\"Cancel queue\""));
         }
