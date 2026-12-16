@@ -1900,7 +1900,6 @@ mod gui {
 
     /// Options shared by every job of a multi-user create batch.
     #[derive(Clone, Copy)]
-    #[allow(dead_code)] // read by the driver added in the next task
     struct BatchShared {
         grant_sudo: bool,
         send_email: bool,
@@ -1908,13 +1907,31 @@ mod gui {
 
     /// A queued multi-user create: jobs waiting, the one running, and the
     /// finished results. Popped by the batch driver.
-    #[allow(dead_code)] // fields are read by the driver added in the next task
     struct CreateBatch {
         jobs: VecDeque<ec2_manager::create_batch::BatchJob>,
         current: Option<ec2_manager::create_batch::BatchJob>,
         results: Vec<ec2_manager::create_batch::JobResult>,
         shared: BatchShared,
         total: usize,
+        /// Jobs dropped by Cancel queue: not run, and not failures.
+        cancelled: usize,
+    }
+
+    /// The toolbar line while a batch runs: `Creating users: 1/4 - jane.doe @ DEV1`.
+    /// An account with no environment is named by its id.
+    fn batch_status_text(
+        done: usize,
+        total: usize,
+        user: &str,
+        key: &ec2_manager::create_batch::EnvKey,
+    ) -> String {
+        let env = key.env.trim();
+        let where_ = if env.is_empty() {
+            key.account_id.clone()
+        } else {
+            env.to_uppercase()
+        };
+        format!("Creating users: {done}/{total} - {user} @ {where_}")
     }
 
     /// Modal state for the "Scripts → Bastion New User / User Restore /
@@ -28607,6 +28624,11 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 );
             }
 
+            if do_run && self.create_batch.is_some() {
+                dlg.error = Some("A multi-user create is already running.".to_string());
+                self.create_user_dialog = Some(dlg);
+                return;
+            }
             if do_run && dlg.mode == UserScriptMode::Create {
                 let bastions: Vec<ec2_manager::create_batch::EnvBastions> =
                     dlg.bastions.iter().map(|r| r.b.clone()).collect();
@@ -31287,6 +31309,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             if self.agent_rem_node_run.is_some()
                 || self.vault_health_run.is_some()
                 || self.create_user_run.is_some()
+                || self.create_batch.is_some()
                 || self.vault_iam_run.is_some()
                 || self.pending_delete.is_some()
                 || !self.pending_script_runs.is_empty()
@@ -31597,6 +31620,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             ctx.request_repaint_after(AGENT_REM_NODE_POLL);
             if self.vault_health_run.is_some()
                 || self.create_user_run.is_some()
+                || self.create_batch.is_some()
                 || self.vault_iam_run.is_some()
                 || self.pending_delete.is_some()
                 || !self.pending_script_runs.is_empty()
@@ -32757,6 +32781,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         ) {
             if self.vault_health_run.is_some()
                 || self.create_user_run.is_some()
+                || self.create_batch.is_some()
                 || self.vault_iam_run.is_some()
                 || self.pending_delete.is_some()
                 || !self.pending_script_runs.is_empty()
@@ -33792,6 +33817,15 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             primary_id: &str,
             secondary_id: &str,
         ) {
+            // Its result would be taken for the batch job's.
+            if self.create_batch.is_some() {
+                self.log_error("vault_iam: refused while a multi-user create is running");
+                self.set_script_status(
+                    "A multi-user create is running; try again when it finishes.".to_string(),
+                    ScriptState::Failed,
+                );
+                return;
+            }
             let target = self
                 .ensure_bastion_session(primary_id, env)
                 .map(|s| (primary_id.to_string(), s))
@@ -33982,6 +34016,10 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             jobs: Vec<ec2_manager::create_batch::BatchJob>,
             shared: BatchShared,
         ) {
+            if self.create_batch.is_some() {
+                self.log_error("create batch refused: a multi-user create is already running");
+                return;
+            }
             for job in &jobs {
                 self.config.set_bastion_selection(
                     &job.key.account_id,
@@ -33999,7 +34037,129 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 results: Vec::new(),
                 shared,
                 total,
+                cancelled: 0,
             });
+        }
+
+        /// Offer a run's ending to the batch. True when it belonged to the
+        /// running batch job and was recorded: the caller shows no popup.
+        fn record_batch_result(
+            &mut self,
+            success: bool,
+            message: &str,
+            details: Option<&str>,
+        ) -> bool {
+            let Some(batch) = self.create_batch.as_mut() else {
+                return false;
+            };
+            let Some(job) = batch.current.take() else {
+                return false;
+            };
+            let message: String = message.chars().take(400).collect();
+            let line = format!(
+                "create batch: {} @ {}: {}",
+                job.username,
+                if job.key.env.trim().is_empty() { &job.key.account_id } else { &job.key.env },
+                message
+            );
+            batch.results.push(ec2_manager::create_batch::JobResult {
+                username: job.username,
+                key: job.key,
+                ok: success,
+                message,
+                details: details.map(str::to_string),
+            });
+            if success {
+                self.log_info(line);
+            } else {
+                self.log_error(line);
+            }
+            true
+        }
+
+        /// Run the batch one job at a time, every frame: record a job that
+        /// ended with no report, start the next once nothing is running, and
+        /// finish when the queue is empty.
+        fn advance_create_batch(&mut self) {
+            let idle = self.create_user_run.is_none() && self.pending_create.is_none();
+            let Some(batch) = self.create_batch.as_mut() else {
+                return;
+            };
+            if batch.current.is_some() {
+                if idle {
+                    self.record_batch_result(false, "ended without a report", None);
+                }
+                return;
+            }
+            if !idle {
+                return;
+            }
+            let Some(job) = batch.jobs.pop_front() else {
+                self.finish_create_batch();
+                return;
+            };
+            let shared = batch.shared;
+            let done = batch.results.len();
+            let total = batch.total;
+            batch.current = Some(job.clone());
+            self.set_script_status(
+                batch_status_text(done, total, &job.username, &job.key),
+                ScriptState::Running,
+            );
+            self.start_user_script_run(
+                UserScriptMode::Create,
+                &job.username,
+                &job.key.account_id,
+                &job.key.env,
+                shared.grant_sudo,
+                true,
+                &job.primary_id,
+                &job.secondary_id,
+                false,
+                CreateExtras {
+                    send_email: shared.send_email,
+                    ticket: job.ticket_subject(),
+                    own_pem_b64: None,
+                },
+            );
+        }
+
+        /// Drop the jobs not yet started; the running one finishes.
+        fn cancel_create_batch_queue(&mut self) {
+            if let Some(batch) = self.create_batch.as_mut() {
+                let n = batch.jobs.len();
+                batch.jobs.clear();
+                batch.cancelled += n;
+                self.log_warn(format!("create batch: queue cancelled, {n} job(s) not run"));
+            }
+        }
+
+        /// The batch is done. Interim: log each result and say the count on
+        /// the status line (the summary popup replaces this).
+        fn finish_create_batch(&mut self) {
+            let Some(batch) = self.create_batch.take() else {
+                return;
+            };
+            for r in &batch.results {
+                let line = format!(
+                    "create batch result: {} @ {}: {}",
+                    r.username, r.key.env, r.message
+                );
+                if r.ok {
+                    self.log_info(line);
+                } else {
+                    self.log_error(line);
+                }
+            }
+            let ok = batch.results.iter().filter(|r| r.ok).count();
+            if batch.cancelled > 0 {
+                self.log_warn(format!("create batch: {} not run", batch.cancelled));
+            }
+            let state = if ok == batch.total { ScriptState::Ok } else { ScriptState::Failed };
+            self.set_script_status(
+                format!("Batch finished: {ok}/{} created", batch.total),
+                state,
+            );
         }
 
         /// Dispatch a Scripts action. Create runs immediately; delete first
@@ -34094,6 +34254,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 let msg = "create_new_user: no AWS context; cannot check the bastions";
                 self.log_error(msg);
                 self.set_script_status(msg, ScriptState::Failed);
+                self.record_batch_result(false, msg, None);
                 return;
             };
             self.pending_create = Some(PendingCreate {
@@ -34564,6 +34725,12 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             pem_path: Option<String>,
             details: Option<String>,
         ) {
+            if self.record_batch_result(success, &message, details.as_deref()) {
+                self.script_status = None;
+                self.script_status_highlight = None;
+                self.script_status_tabs.clear();
+                return;
+            }
             self.script_status = None;
             self.script_status_highlight = None;
             self.script_status_tabs.clear();
@@ -37049,6 +37216,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 // unrelated command would tear down a healthy create.
                 let run_in_flight = !self.pending_script_runs.is_empty()
                     || self.create_user_run.is_some()
+                    || self.create_batch.is_some()
                     || self.vault_iam_run.is_some()
                     || self.vault_health_run.is_some()
                     || self.pending_delete.is_some();
@@ -52045,6 +52213,10 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 self.render_custom_alert_dialog(ctx);
                 self.pump_script_runs();
                 self.poll_script_events();
+                self.advance_create_batch();
+                if self.create_batch.is_some() {
+                    ctx.request_repaint_after(Duration::from_millis(250));
+                }
                 self.poll_alerts_events();
                 self.poll_alerts_badge();
                 self.poll_alert_detail_events();
@@ -52234,6 +52406,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 // Set by the toolbar's ✖ and acted on after the panel, so
                 // the clear does not borrow `self` inside its own closure.
                 let mut clear_status = false;
+                let mut cancel_batch_queue = false;
                 // Saved Cassandra restart schedules, read once per frame for
                 // the toolbar chip, `has_status` and the notice lines.
                 let cassandra_rows = self.cassandra_schedule_rows();
@@ -53367,6 +53540,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 });
                 let has_status = !self.disk_script_lines.is_empty()
                     || self.script_status.is_some()
+                    || self.create_batch.is_some()
                     || self.tunnel_status.is_some()
                     || self.script_status_highlight.is_some()
                     || self.unhealthy_host_notice.is_some()
@@ -53387,6 +53561,19 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                             if let Some((text, state)) = self.script_status.clone() {
                                 let c = status_color(&state, ui);
                                 ui.label(notification_text(ui, c, text));
+                            }
+                            // A multi-user create: drop the jobs not yet
+                            // started; the running one finishes.
+                            if self.create_batch.as_ref().is_some_and(|b| !b.jobs.is_empty())
+                                && ui
+                                    .small_button("Cancel queue")
+                                    .on_hover_text(
+                                        "Stop after the user being created now. \
+                                         The rest are not run.",
+                                    )
+                                    .clicked()
+                            {
+                                cancel_batch_queue = true;
                             }
                             if let Some((text, state)) = self.tunnel_status.clone() {
                                 // The success line is transient. Expiry is
@@ -53518,6 +53705,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 });
                 if clear_status {
                     self.clear_status_messages();
+                }
+                if cancel_batch_queue {
+                    self.cancel_create_batch_queue();
                 }
 
                 if self.main_tab == MainTab::Inventory {
@@ -73693,6 +73883,76 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             // Restore and Delete still reach the runner directly.
             assert!(body.contains("self.start_user_script_run("));
             assert!(method_body(src, "fn start_create_batch(").contains("set_bastion_selection("));
+        }
+
+        #[test]
+        fn a_batch_job_result_is_captured_instead_of_a_popup() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let show = method_body(src, "fn show_script_result(");
+            let first = show.find("self.").expect("a statement");
+            assert!(
+                show[first..].starts_with("self.record_batch_result(success, &message, details.as_deref())"),
+                "show_script_result must offer the result to the batch first"
+            );
+            let capture = &show[first..show.find("self.script_result_popup = Some(").unwrap()];
+            assert!(capture.contains("return;"), "a captured result shows no popup");
+            let rec = method_body(src, "fn record_batch_result(");
+            assert!(rec.contains("current.take()"));
+            assert!(rec.contains("chars().take(400)"));
+            // The pre-flight's no-context branch shows no popup, so it reports itself.
+            let pre = method_body(src, "fn begin_create_preflight(");
+            let no_ctx = &pre[..pre.find("self.pending_create = Some(").unwrap()];
+            assert!(no_ctx.contains("self.record_batch_result(false,"));
+        }
+
+        #[test]
+        fn the_batch_driver_waits_for_the_previous_job_and_runs_each_frame() {
+            let whole = include_str!("ec2_manager_gui.rs");
+            let src = &whole[..whole.find("    mod tests {").expect("the test module")];
+            let drive = method_body(src, "fn advance_create_batch(");
+            assert!(drive.contains(
+                "self.create_user_run.is_none() && self.pending_create.is_none()"
+            ));
+            assert!(drive.contains("ended without a report"));
+            assert!(drive.contains("self.start_user_script_run("));
+            assert!(drive.contains("UserScriptMode::Create"));
+            assert!(drive.contains("job.ticket_subject()"));
+            assert!(drive.contains("self.finish_create_batch()"));
+            assert!(src.contains(
+                "self.poll_script_events();\n                self.advance_create_batch();"
+            ));
+            // A second batch is refused, in the dialog and at the queue.
+            let dlg = method_body(src, "fn render_create_user_dialog(");
+            assert!(dlg.contains("A multi-user create is already running."));
+            assert!(method_body(src, "fn start_create_batch(").contains("self.create_batch.is_some()"));
+            // Other Scripts runs wait for the batch.
+            for f in [
+                "fn start_agent_rem_node_run(",
+                "fn start_next_queued_node_run(",
+                "fn enqueue_vault_health_run(",
+                "fn enqueue_vault_iam_run(",
+            ] {
+                assert!(method_body(src, f).contains("self.create_batch.is_some()"), "{f}");
+            }
+            // And the queue can be cancelled from the status line.
+            assert!(src.contains("\"Cancel queue\""));
+        }
+
+        #[test]
+        fn the_batch_status_line_names_progress_user_and_environment() {
+            let key = |a: &str, e: &str| ec2_manager::create_batch::EnvKey {
+                account_id: a.into(),
+                env: e.into(),
+            };
+            assert_eq!(
+                batch_status_text(1, 4, "jane.doe", &key("123", "dev1")),
+                "Creating users: 1/4 - jane.doe @ DEV1"
+            );
+            assert_eq!(
+                batch_status_text(0, 2, "bob", &key("123456789012", " ")),
+                "Creating users: 0/2 - bob @ 123456789012"
+            );
         }
 
         #[test]
