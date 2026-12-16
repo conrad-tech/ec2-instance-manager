@@ -28222,6 +28222,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                     egui::ComboBox::from_id_salt(format!("cnu_envs_{i}"))
                                         .selected_text(text)
                                         .width(280.0)
+                                        .close_behavior(
+                                            egui::PopupCloseBehavior::CloseOnClickOutside,
+                                        )
                                         .show_ui(ui, |ui| {
                                             for (row, auth) in
                                                 environments.iter().zip(env_auth.iter())
@@ -73603,6 +73606,11 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             assert!(body.contains("\"Add user\""));
             assert!(body.contains("\"Add ticket\""));
             assert!(body.contains("cnu_envs_"));
+            let combo = body.find("cnu_envs_").unwrap();
+            assert!(
+                body[combo..combo + 600].contains("PopupCloseBehavior::CloseOnClickOutside"),
+                "the env picker must stay open while ticking"
+            );
             assert!(body.contains("\"firstname.lastname\""));
             // The single-user grid is for Restore / Delete only.
             let grid = body.find("egui::Grid::new(\"cnu_grid\")").expect("grid");
