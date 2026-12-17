@@ -137,6 +137,60 @@ pub fn discovered_envs<'a>(
     }
 }
 
+/// Environments named by the account's **bastions** — the instances the
+/// configured `primary_bastion_filter` / `secondary_bastion_filter` match (case-
+/// insensitive substring of the id or name). This is what lets a new
+/// environment appear in an account that declares others: if it has a bastion,
+/// the Scripts dialogs can use it, so it is offered without being declared.
+///
+/// A blank filter matches **nothing** here (it means "show everything" for the
+/// dropdowns, and reading it that way would discover every environment from
+/// every instance, which is the stray-tag problem a declared list exists to
+/// stop). Tag precedence is the same per-account rule as [`discovered_envs`].
+pub fn bastion_envs<'a>(
+    rows: impl Iterator<Item = (&'a str, &'a str, &'a std::collections::BTreeMap<String, String>)>,
+    filters: &[&str],
+    primary: &[String],
+    fallback: &[String],
+) -> Vec<String> {
+    let needles: Vec<String> = filters
+        .iter()
+        .map(|f| f.trim().to_ascii_lowercase())
+        .filter(|f| !f.is_empty())
+        .collect();
+    let matched: Vec<&std::collections::BTreeMap<String, String>> = rows
+        .filter(|(id, name, _)| {
+            let id = id.to_ascii_lowercase();
+            let name = name.to_ascii_lowercase();
+            needles.iter().any(|n| id.contains(n) || name.contains(n))
+        })
+        .map(|(_, _, tags)| tags)
+        .collect();
+    discovered_envs(matched.into_iter(), primary, fallback)
+}
+
+/// The **excluded** environments that have a bastion: the subset of `hidden`
+/// (the Exclude Env selection, lowercase) that [`bastion_envs`] finds. Those
+/// are environments the Scripts dialogs could use but the user has switched
+/// off, which is worth saying once rather than leaving silent. Returned
+/// lowercase, sorted, deduped.
+pub fn excluded_bastion_envs<'a>(
+    rows: impl Iterator<Item = (&'a str, &'a str, &'a std::collections::BTreeMap<String, String>)>,
+    filters: &[&str],
+    primary: &[String],
+    fallback: &[String],
+    hidden: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    let mut out: Vec<String> = bastion_envs(rows, filters, primary, fallback)
+        .into_iter()
+        .map(|e| e.to_ascii_lowercase())
+        .filter(|e| hidden.iter().any(|h| h.trim().eq_ignore_ascii_case(e)))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 pub fn build(
     account_id: &str,
     account_label: &str,
@@ -231,6 +285,58 @@ mod tests {
         );
         assert_eq!(got, vec!["shared".to_string(), "prod".to_string()]);
         assert!(discovered_envs([].iter(), &keys(&["MMODAL_ENV"]), &keys(&["Env"])).is_empty());
+    }
+
+    #[test]
+    fn a_bastion_names_its_environment_even_in_a_declared_account() {
+        let bastion = tags(&[("MMODAL_ENV", "NewEnv")]);
+        let web = tags(&[("MMODAL_ENV", "stray")]);
+        let rows = [
+            ("i-1", "newenv-bastion-1", &bastion),
+            ("i-2", "web-1", &web),
+        ];
+        let got = bastion_envs(
+            rows.iter().map(|(a, b, c)| (*a, *b, *c)),
+            &["bastion", "bastion"],
+            &keys(&["MMODAL_ENV"]),
+            &keys(&["Env"]),
+        );
+        assert_eq!(got, vec!["NewEnv".to_string()], "non-bastions add nothing");
+    }
+
+    #[test]
+    fn a_blank_bastion_filter_discovers_nothing() {
+        let t = tags(&[("MMODAL_ENV", "x")]);
+        let rows = [("i-1", "bastion", &t)];
+        let got = bastion_envs(
+            rows.iter().map(|(a, b, c)| (*a, *b, *c)),
+            &["", "  "],
+            &keys(&["MMODAL_ENV"]),
+            &[],
+        );
+        assert!(got.is_empty());
+    }
+
+    #[test]
+    fn only_excluded_environments_with_a_bastion_are_reported() {
+        let a = tags(&[("MMODAL_ENV", "DEV3")]);
+        let b = tags(&[("MMODAL_ENV", "dev4")]);
+        let c = tags(&[("MMODAL_ENV", "dev5")]);
+        let rows = [
+            ("i-1", "dev3-bastion", &a),
+            ("i-2", "dev4-bastion", &b),
+            ("i-3", "dev5-web", &c),
+        ];
+        let hidden: std::collections::HashSet<String> =
+            ["dev3".to_string(), "dev5".to_string()].into_iter().collect();
+        let got = excluded_bastion_envs(
+            rows.iter().map(|(x, y, z)| (*x, *y, *z)),
+            &["bastion"],
+            &keys(&["MMODAL_ENV"]),
+            &[],
+            &hidden,
+        );
+        assert_eq!(got, vec!["dev3".to_string()]);
     }
 
     fn declared(names: &[&str]) -> Vec<AccountEnvironment> {

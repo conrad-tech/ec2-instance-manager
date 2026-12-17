@@ -14177,6 +14177,14 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         /// Unlike `instance_age_notice` a later one does not replace an earlier
         /// one, and only the toolbar's clear button removes them.
         instance_age_protected_lines: Vec<String>,
+        /// Flashing-yellow toolbar lines naming excluded environments that
+        /// have bastions (`poll_excluded_bastion_envs`). Cleared only by the
+        /// toolbar's clear button.
+        excluded_bastion_lines: Vec<String>,
+        /// `<profile_id>:<env>` already reported this session, so clearing a
+        /// line does not bring it back on the next check.
+        excluded_bastion_notified: std::collections::HashSet<String>,
+        excluded_bastion_checked_at: Option<Instant>,
         /// Alert id -> the same text, for the alert window. **Never cleared by
         /// the toolbar's button**: the window's line is meant to be always
         /// there for as long as the app runs.
@@ -15448,6 +15456,9 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 node_exporter_closing: HashSet::new(),
                 instance_age_notice: None,
                 instance_age_protected_lines: Vec::new(),
+                excluded_bastion_lines: Vec::new(),
+                excluded_bastion_notified: std::collections::HashSet::new(),
+                excluded_bastion_checked_at: None,
                 protected_alerts: std::collections::HashMap::new(),
                 pending_notify: Vec::new(),
                 fed_auth_enabled: features
@@ -17048,6 +17059,10 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 &self.inventory,
                 self.selected_profile.as_deref(),
                 &self.config,
+                (
+                    self.primary_bastion_filter.as_str(),
+                    self.secondary_bastion_filter.as_str(),
+                ),
             );
             // Diagnostic: why might the environment color legend be empty?
             let env_keys = self
@@ -18754,6 +18769,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 || self.unhealthy_host_notice.is_some()
                 || self.instance_age_notice.is_some()
                 || !self.instance_age_protected_lines.is_empty()
+                || !self.excluded_bastion_lines.is_empty()
                 || self.disk_script_lines.iter().any(|l| l.state == ScriptState::Failed)
                 || !self.message.is_empty()
         }
@@ -18774,6 +18790,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             self.unhealthy_host_notice = None;
             self.instance_age_notice = None;
             self.instance_age_protected_lines.clear();
+            self.excluded_bastion_lines.clear();
             self.disk_script_lines.retain(|l| l.state != ScriptState::Failed);
 
             if let Some((_, ScriptState::Failed)) = self.tunnel_status {
@@ -22494,7 +22511,29 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 // An account that declares its environments is covered by
                 // that list; nothing is discovered from its tags on top.
                 let discovered: Vec<String> = if !declared.is_empty() {
-                    Vec::new()
+                    // Declared list stays authoritative, but an environment
+                    // that has a bastion (per the features.json bastion
+                    // filters) is added: the Scripts dialogs can use it.
+                    self.profile_inventory_cache
+                        .get(&profile_id)
+                        .map(|(inv, _)| {
+                            ec2_manager::script_env::bastion_envs(
+                                inv.instances.iter().map(|i| {
+                                    (
+                                        i.instance_id.as_str(),
+                                        i.name.as_deref().unwrap_or(""),
+                                        &i.tags,
+                                    )
+                                }),
+                                &[
+                                    self.primary_bastion_filter.as_str(),
+                                    self.secondary_bastion_filter.as_str(),
+                                ],
+                                &primary_keys,
+                                &fallback_keys,
+                            )
+                        })
+                        .unwrap_or_default()
                 } else {
                     self.profile_inventory_cache
                         .get(&profile_id)
@@ -22516,6 +22555,68 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 ));
             }
             rows
+        }
+
+        /// Once authentication is good for an account and its inventory is
+        /// loaded, say so (a flashing yellow toolbar line, cleared only by the
+        /// clear button) when an environment the user has **excluded** has
+        /// bastions matching the `features.json` bastion filters. Environments
+        /// are the `MMODAL_ENV` tag. Checked at most every 5s, and each
+        /// `<profile>:<env>` is reported once per session, so clearing a line
+        /// does not bring it back.
+        fn poll_excluded_bastion_envs(&mut self) {
+            if self.hidden_envs.is_empty() {
+                return;
+            }
+            if self
+                .excluded_bastion_checked_at
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+            {
+                return;
+            }
+            self.excluded_bastion_checked_at = Some(Instant::now());
+            let mut found: Vec<(String, String, String)> = Vec::new();
+            for p in self.config.profiles.clone() {
+                if self.script_env_auth(&p.profile_id) != AuthStatus::Ok {
+                    continue;
+                }
+                let instances: &[Instance] = if self.selected_profile.as_deref()
+                    == Some(p.profile_id.as_str())
+                {
+                    &self.inventory.instances
+                } else if let Some((inv, _)) = self.profile_inventory_cache.get(&p.profile_id) {
+                    &inv.instances
+                } else {
+                    continue;
+                };
+                let (primary_keys, fallback_keys) = self.config.env_tag_tiers_for(&p.profile_id);
+                for env in ec2_manager::script_env::excluded_bastion_envs(
+                    instances.iter().map(|i| {
+                        (i.instance_id.as_str(), i.name.as_deref().unwrap_or(""), &i.tags)
+                    }),
+                    &[
+                        self.primary_bastion_filter.as_str(),
+                        self.secondary_bastion_filter.as_str(),
+                    ],
+                    &primary_keys,
+                    &fallback_keys,
+                    &self.hidden_envs,
+                ) {
+                    found.push((p.profile_id.clone(), p.display_name.clone(), env));
+                }
+            }
+            for (profile_id, label, env) in found {
+                if !self.excluded_bastion_notified.insert(format!("{profile_id}:{env}")) {
+                    continue;
+                }
+                let text = format!(
+                    "Excluded environment {} ({label}) has bastions. It is hidden from \
+                     Inventory and the Scripts dropdowns; un-tick it in Exclude Env to use it.",
+                    env.to_ascii_uppercase()
+                );
+                self.log_warn(text.clone());
+                self.excluded_bastion_lines.push(text);
+            }
         }
 
         /// Auth status of the profile behind a Scripts-dialog environment row.
@@ -52472,6 +52573,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 // successful `fed up` is picked up by the existing mtime poll
                 // rather than needing its own refresh path.
                 self.poll_fed_auth();
+                self.poll_excluded_bastion_envs();
                 self.poll_ssh_config();
                 self.poll_port_tunnels();
                 self.poll_probe_results();
@@ -53994,6 +54096,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                     || !self.disk_grow_growing.is_empty()
                     || self.instance_age_notice.is_some()
                     || !self.instance_age_protected_lines.is_empty()
+                    || !self.excluded_bastion_lines.is_empty()
                     || !cassandra_rows.is_empty()
                     || !self.message.is_empty();
                 if has_status {
@@ -54096,6 +54199,13 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                 ui.label(notification_text(ui, c, text));
                             }
                             for text in self.instance_age_protected_lines.clone() {
+                                let c = flashing_yellow(ui);
+                                ui.label(notification_text(ui, c, text));
+                            }
+                            if !self.excluded_bastion_lines.is_empty() {
+                                ctx.request_repaint_after(Duration::from_millis(100));
+                            }
+                            for text in self.excluded_bastion_lines.clone() {
                                 let c = flashing_yellow(ui);
                                 ui.label(notification_text(ui, c, text));
                             }
@@ -63535,6 +63645,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_account_color_map(
         profiles: &[ProfileConfig],
         extra_profile_ids: &[String],
@@ -63543,6 +63654,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
         current_inventory: &Inventory,
         current_profile: Option<&str>,
         config: &ec2_manager::config::AppConfig,
+        bastion_filters: (&str, &str),
     ) -> HashMap<String, egui::Color32> {
         let mut map = HashMap::new();
 
@@ -63604,7 +63716,24 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 &config.user_environments,
             );
             let mut envs: Vec<String> = if !declared.is_empty() {
-                declared.iter().map(|e| e.name.trim().to_ascii_lowercase()).collect()
+                let (primary_keys, fallback_keys) = config.env_tag_tiers_for(profile_id);
+                let mut v: Vec<String> =
+                    declared.iter().map(|e| e.name.trim().to_ascii_lowercase()).collect();
+                // Same addition as the Scripts dropdowns: an environment with
+                // a bastion is listed even when the account declares others.
+                v.extend(
+                    ec2_manager::script_env::bastion_envs(
+                        instances.iter().map(|i| {
+                            (i.instance_id.as_str(), i.name.as_deref().unwrap_or(""), &i.tags)
+                        }),
+                        &[bastion_filters.0, bastion_filters.1],
+                        &primary_keys,
+                        &fallback_keys,
+                    )
+                    .into_iter()
+                    .map(|e| e.to_ascii_lowercase()),
+                );
+                v
             } else {
                 let (primary_keys, fallback_keys) = config.env_tag_tiers_for(profile_id);
                 ec2_manager::script_env::discovered_envs(
