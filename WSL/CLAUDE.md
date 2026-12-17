@@ -1706,10 +1706,15 @@ no watcher naming them the whole dropdown is gone rather than drawn empty.
 - **Jira and Alerts each own a source too** (`log_jira`, `log_alerts`). They
   had none, so 27 lines carrying ticket keys, comment activity, alert ids and
   acknowledgements went to `App` and were readable by anyone who opened the
-  Logs tab. Their visibility keys on `allowed_users` **alone**, without the
-  credential and site terms `jira_visible_for` / `alerts_visible_for` also
-  require: those decide whether the feature can *work*, and a listed user
-  whose token expired still needs to read the line saying so.
+  Logs tab. **Changed 2026-12-17:** they are now shown only where the feature
+  is actually working for this machine -- on `allowed_users` AND credentials
+  (and, for Jira, a site) resolved (`LogVisibility::only_where_working`,
+  applied in `App::new` with `jira_enabled` / `alerts_visible_for`). Before
+  that they keyed on `allowed_users` alone so a listed user with an expired
+  token could read the line saying so; the cost of the change, accepted at
+  the maintainer's request, is that such a user now sees nothing from these
+  two sources (no `gates: jira=false`) until credentials resolve. The
+  watchers' sources keep the list-membership rule.
 - **The dropdown is `Sources`, not `On-Call`.** It stopped being an on-call
   filter when those two joined it, and a label that lies about its contents is
   how somebody concludes their rows are not in it. It is also drawn **outside**

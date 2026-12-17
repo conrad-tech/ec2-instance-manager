@@ -818,6 +818,18 @@ mod gui {
             }
         }
 
+        /// Jira and Alerts lines are shown only where the feature is actually
+        /// on for this machine: on the list AND credentials (and, for Jira,
+        /// a site) resolved. A listed user whose feature is dark (for example
+        /// no token stored) otherwise reads `gates: jira=false` and the
+        /// "not available" startup reasons for a feature they cannot use.
+        /// The watchers' sources are untouched.
+        fn only_where_working(mut self, jira_working: bool, alerts_working: bool) -> Self {
+            self.jira = self.jira && jira_working;
+            self.alerts = self.alerts && alerts_working;
+            self
+        }
+
         /// May this user see lines from `source`? `App` is everything that is
         /// not an on-call script and is always visible.
         fn shows(self, source: LogSource) -> bool {
@@ -15198,6 +15210,13 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                 log_visibility: LogVisibility::for_user(
                     &features,
                     &ec2_manager::features::current_os_user(),
+                )
+                .only_where_working(
+                    jira_enabled,
+                    features.alerts_visible_for(
+                        &ec2_manager::features::current_os_user(),
+                        &resolved_alerts_auth,
+                    ),
                 ),
                 log_search_focus: false,
                 terminals,
@@ -79702,6 +79721,31 @@ drwxr-xr-x 5 user user 4096 Jan 10 12:00 ..
                 LogVisibility::for_user(&features, "bconrad").shows(LogSource::Jira),
                 "but its own user still reads why"
             );
+        }
+
+        /// Jira and Alerts output is hidden while the feature is not working
+        /// for this machine, even for a listed user; the watchers' sources
+        /// are left alone.
+        #[test]
+        fn jira_and_alerts_lines_are_shown_only_where_the_feature_is_working() {
+            let all = LogVisibility {
+                jira: true,
+                alerts: true,
+                disk_grow: true,
+                ..Default::default()
+            };
+            let dark = all.only_where_working(false, false);
+            assert!(!dark.shows(LogSource::Jira));
+            assert!(!dark.shows(LogSource::Alerts));
+            assert!(dark.shows(LogSource::DiskGrow), "a watcher's source is not touched");
+            assert!(dark.shows(LogSource::App));
+
+            let jira_only = all.only_where_working(true, false);
+            assert!(jira_only.shows(LogSource::Jira));
+            assert!(!jira_only.shows(LogSource::Alerts));
+
+            let unlisted = LogVisibility::default().only_where_working(true, true);
+            assert!(!unlisted.shows(LogSource::Jira), "working does not grant visibility");
         }
 
         /// The sources dropdown covers the watchers as well as the two
