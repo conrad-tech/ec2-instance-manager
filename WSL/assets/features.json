@@ -36,7 +36,7 @@
   "on_call_test": {
     "allowed_users": []
   },
-  "_alerts_comment": "On-call Alerts button (Jira Service Management Operations). The Atlassian cloud id, email and API token are NEVER stored here -- this file is committed to git. They resolve environment -> Windows Credential Manager only (see src/jsm_auth.rs): cmdkey /generic:ec2_manager/jsm /user:<atlassian email> /pass:<API token> (or scripts/store_jsm_credential.ps1), and cmdkey /generic:ec2_manager/jsm_cloud_id /user:x /pass:<cloud id>; the matching environment-variable overrides are ATLASSIAN_EMAIL, JIRA_TOKEN and CLOUD_ID. allowed_users lists the OS usernames (Windows USERNAME / Linux USER, matched case-insensitively) that may see the Alerts button; use [\"*\"] for everyone, [] to hide it from everyone. The button only appears when a complete set of credentials resolves AND the user is on the list.",
+  "_alerts_comment": "On-call Alerts button (Jira Service Management Operations). The Atlassian cloud id, email and API token are NEVER stored here -- this file is committed to git. They resolve environment -> Windows Credential Manager only (see src/jsm_auth.rs): cmdkey /generic:ec2_manager/jsm_api_key /user:<atlassian email> /pass:<API token> (or scripts/store_jsm_credential.ps1), and cmdkey /generic:ec2_manager/jsm_cloud_id /user:x /pass:<cloud id>; the matching environment-variable overrides are ATLASSIAN_EMAIL, JIRA_TOKEN and CLOUD_ID. allowed_users lists the OS usernames (Windows USERNAME / Linux USER, matched case-insensitively) that may see the Alerts button; use [\"*\"] for everyone, [] to hide it from everyone. The button only appears when a complete set of credentials resolves AND the user is on the list.",
   "alerts": {
     "allowed_users": []
   },

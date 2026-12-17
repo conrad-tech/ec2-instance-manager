@@ -9,7 +9,7 @@
 //! generic credentials, each with a matching environment-variable override
 //! (target ↔ env var, one line each):
 //!
-//! - `ec2_manager/jsm` ↔ `ATLASSIAN_EMAIL_ENV` / `JIRA_TOKEN_ENV` —
+//! - `ec2_manager/jsm_api_key` ↔ `ATLASSIAN_EMAIL_ENV` / `JIRA_TOKEN_ENV` —
 //!   username = Atlassian email, password = API token
 //! - `ec2_manager/jsm_cloud_id` ↔ `CLOUD_ID_ENV` — password = cloud id
 //!   (username is a placeholder)
@@ -43,7 +43,7 @@
 use crate::alerts::AlertsAuth;
 
 /// Credential Manager target for the JSM email/token pair.
-pub const JSM_CREDENTIAL_TARGET: &str = "ec2_manager/jsm";
+pub const JSM_CREDENTIAL_TARGET: &str = "ec2_manager/jsm_api_key";
 /// Environment variable that overrides the stored/JSON Atlassian email.
 pub const ATLASSIAN_EMAIL_ENV: &str = "ATLASSIAN_EMAIL";
 /// Environment variable that overrides the stored/JSON API token.

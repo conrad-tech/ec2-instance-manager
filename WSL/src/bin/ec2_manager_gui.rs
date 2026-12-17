@@ -53920,7 +53920,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
                                 } else {
                                     // Site is configured but no token — the
                                     // usual case is JIRA_TOKEN not exported.
-                                    let msg = "Alerts: no API token. Set JIRA_TOKEN in your environment, or store it in Windows Credential Manager (ec2_manager/jsm), and restart.";
+                                    let msg = "Alerts: no API token. Set JIRA_TOKEN in your environment, or store it in Windows Credential Manager (ec2_manager/jsm_api_key), and restart.";
                                     self.log_error(msg);
                                     self.set_script_status(msg, ScriptState::Failed);
                                 }
@@ -56048,7 +56048,7 @@ const DISK_SCRIPT_OK_BANNER: Duration = Duration::from_secs(60);
             return Some(
                 "jira: no Jira Tickets button — no JSM credentials resolved. Set \
                  ATLASSIAN_EMAIL, JIRA_TOKEN and CLOUD_ID, or store them in Windows \
-                 Credential Manager (ec2_manager/jsm, ec2_manager/jsm_cloud_id)"
+                 Credential Manager (ec2_manager/jsm_api_key, ec2_manager/jsm_cloud_id)"
                     .to_string(),
             );
         }

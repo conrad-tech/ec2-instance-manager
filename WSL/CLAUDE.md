@@ -587,7 +587,11 @@ committed, so none of the five JSM/Opsgenie values (cloud id, email, token,
 JSM schedule id, Atlassian account id — plus the Opsgenie API key) may live in
 it. They resolve environment → Windows Credential Manager only, via
 `src/jsm_auth.rs` (`load_auth`, `resolve_id`); see `scripts/store_jsm_credential.ps1`
-or the `cmdkey` one-liners in its header to store them. The button also stays
+or the `cmdkey` one-liners in its header to store them. The email + API token
+pair lives in the Credential Manager target **`ec2_manager/jsm_api_key`**
+(username = email, password = token); it was `ec2_manager/jsm` until
+2026-12-17, so an older machine must re-store it or Alerts and Jira report no
+API token. The Opsgenie key target is separate and nothing reads it yet. The button also stays
 hidden when that resolution comes back incomplete — it fails closed, like
 `allow_delete_user`. `Features::alerts_visible_for` takes the resolved
 `AlertsAuth` as a parameter rather than looking it up itself, because

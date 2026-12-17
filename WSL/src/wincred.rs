@@ -1,7 +1,7 @@
 //! Read a Windows Credential Manager *generic* credential.
 //!
 //! Write side is `scripts/store_jsm_credential.ps1`, `cmdkey
-//! /generic:ec2_manager/jsm /user:<email> /pass`, or the Credential Manager
+//! /generic:ec2_manager/jsm_api_key /user:<email> /pass`, or the Credential Manager
 //! GUI — all use the same target name and the same username/secret shape, so
 //! whichever one wrote the credential, this reads it. They agree on the
 //! target and the (username, secret) shape but not necessarily on the

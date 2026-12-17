@@ -3,7 +3,7 @@
 # ever live in assets/features.json (that file is committed to git). See
 # src/jsm_auth.rs for the full target <-> env-var table this script writes.
 #
-# 1. ec2_manager/jsm             - username = Atlassian email, password = API
+# 1. ec2_manager/jsm_api_key     - username = Atlassian email, password = API
 #                                   token: exactly the pair curl needs for
 #                                   `user = "<email>:<token>"`. REQUIRED.
 # 2. ec2_manager/jsm_cloud_id     - password = Atlassian cloud id (the UUID in
@@ -32,7 +32,7 @@
 # prompts), or the Credential Manager GUI, work too -- wincred.rs reads
 # whichever encoding the writer used. One-liner equivalents, if you would
 # rather skip this script entirely:
-#   cmdkey /generic:ec2_manager/jsm /user:<email> /pass
+#   cmdkey /generic:ec2_manager/jsm_api_key /user:<email> /pass
 #   cmdkey /generic:ec2_manager/jsm_cloud_id /user:x /pass
 #   cmdkey /generic:ec2_manager/jsm_schedule_id /user:x /pass
 #   cmdkey /generic:ec2_manager/jsm_account_id /user:x /pass
@@ -76,8 +76,8 @@ function Read-Secret([string]$prompt) {
 # 1. Email + token pair (required).
 $email = Read-Host 'Atlassian email'
 $tok   = Read-Secret 'JSM API token'
-[CredMan]::Save('ec2_manager/jsm', $email, $tok)
-Write-Host 'Stored as ec2_manager/jsm'
+[CredMan]::Save('ec2_manager/jsm_api_key', $email, $tok)
+Write-Host 'Stored as ec2_manager/jsm_api_key'
 
 # 2-5. Everything else is optional -- press Enter to skip any of them.
 $cloudId = Read-Secret 'Atlassian cloud id (Enter to skip)'
@@ -104,4 +104,4 @@ if ($genieKey) {
   Write-Host 'Stored as ec2_manager/opsgenie_api_key'
 }
 
-Write-Host 'Done. Verify with: cmdkey /list:ec2_manager/jsm  (and the other targets above)'
+Write-Host 'Done. Verify with: cmdkey /list:ec2_manager/jsm_api_key  (and the other targets above)'
