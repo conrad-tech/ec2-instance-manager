@@ -862,6 +862,24 @@ pub fn fetch_on_calls(auth: &AlertsAuth, schedule_id: &str) -> Result<String> {
     curl_request(auth, &url, &[("flat", "true".to_string())], None)
 }
 
+/// Raw body of the schedule timeline for the next `months` months: every
+/// rotation's periods with start/end dates. Unparsed, like [`fetch_on_calls`]
+/// — `oncall::parse_shifts` walks it, since the nesting has varied.
+pub fn fetch_timeline(auth: &AlertsAuth, schedule_id: &str, months: u32) -> Result<String> {
+    require_complete(auth)?;
+    validate_alert_id(schedule_id)?;
+    let url = format!("{}/schedules/{schedule_id}/timeline", ops_base(auth));
+    curl_request(
+        auth,
+        &url,
+        &[
+            ("interval", months.max(1).to_string()),
+            ("intervalUnit", "months".to_string()),
+        ],
+        None,
+    )
+}
+
 /// One GET against the alerts endpoint. Credentials go in on stdin via curl's
 /// `-K -` config so the token never appears in argv.
 fn curl_get(auth: &AlertsAuth, base: &str, offset: u32) -> Result<String> {

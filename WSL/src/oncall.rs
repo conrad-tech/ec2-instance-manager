@@ -8,6 +8,10 @@
 //! off call, which is the conservative direction on both axes.
 
 use crate::alerts::AlertsAuth;
+use std::sync::{Mutex, OnceLock};
+
+use chrono::{DateTime, Duration, Utc};
+
 use crate::error::{AppError, Result};
 
 /// True when `id` appears anywhere in the JSON body as a complete string
@@ -22,15 +26,16 @@ pub fn response_mentions(body: &str, id: &str) -> bool {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
         return false;
     };
-    fn walk(v: &serde_json::Value, needle: &str) -> bool {
-        match v {
-            serde_json::Value::String(s) => s.trim() == needle,
-            serde_json::Value::Array(a) => a.iter().any(|x| walk(x, needle)),
-            serde_json::Value::Object(o) => o.values().any(|x| walk(x, needle)),
-            _ => false,
-        }
+    value_mentions(&value, needle)
+}
+
+fn value_mentions(v: &serde_json::Value, needle: &str) -> bool {
+    match v {
+        serde_json::Value::String(s) => s.trim() == needle,
+        serde_json::Value::Array(a) => a.iter().any(|x| value_mentions(x, needle)),
+        serde_json::Value::Object(o) => o.values().any(|x| value_mentions(x, needle)),
+        _ => false,
     }
-    walk(&value, needle)
 }
 
 /// Ask the schedule whether `account_id` currently holds the pager.
@@ -50,7 +55,7 @@ pub fn is_on_call(auth: &AlertsAuth, schedule_id: &str, account_id: &str) -> Res
                 .to_string(),
         ));
     }
-    with_retries(LOOKUP_ATTEMPTS, LOOKUP_BACKOFF, std::thread::sleep, || {
+    let live = with_retries(LOOKUP_ATTEMPTS, LOOKUP_BACKOFF, std::thread::sleep, || {
         let body = crate::alerts::fetch_on_calls(auth, schedule_id.trim())?;
         // A body that is not JSON (a gateway's HTML error page that still
         // came back 200, say) is a failed lookup, not "nobody is on call".
@@ -61,7 +66,150 @@ pub fn is_on_call(auth: &AlertsAuth, schedule_id: &str, account_id: &str) -> Res
             ));
         }
         Ok(response_mentions(&body, account_id))
-    })
+    });
+    let key = (schedule_id.trim().to_string(), account_id.trim().to_string());
+    match live {
+        Ok(v) => {
+            refresh_shifts_if_stale(auth, &key);
+            Ok(v)
+        }
+        // Still failing after the retries: trust the cached schedule rather
+        // than reporting "off call" to somebody who is on call. With no
+        // cache the original error stands.
+        Err(e) => match cached_answer(&key, Utc::now()) {
+            Some(v) => Ok(v),
+            None => Err(e),
+        },
+    }
+}
+
+/// How often the cached schedule is re-read while a shift is live or near.
+const SHIFTS_REFRESH_ACTIVE: Duration = Duration::hours(2);
+
+/// ...and when none of the next [`QUIET_LOOKAHEAD`] holds a shift.
+const SHIFTS_REFRESH_QUIET: Duration = Duration::hours(24);
+
+/// A stretch this long with no shift in it counts as a quiet week.
+const QUIET_LOOKAHEAD: Duration = Duration::days(7);
+
+/// How long to leave the cached schedule alone. Every 2 hours when on call
+/// now or with a shift starting within the week; once a day when the whole
+/// coming week is free, since nothing about it is likely to change often.
+fn refresh_interval(shifts: &[Shift], now: DateTime<Utc>) -> Duration {
+    let busy = shifts.iter().any(|s| s.end > now && s.start < now + QUIET_LOOKAHEAD);
+    if busy { SHIFTS_REFRESH_ACTIVE } else { SHIFTS_REFRESH_QUIET }
+}
+
+/// How far ahead the timeline is requested.
+const SHIFTS_MONTHS: u32 = 2;
+
+/// One shift of `account_id`'s, from the schedule timeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shift {
+    pub start: DateTime<Utc>,
+    pub end: DateTime<Utc>,
+}
+
+struct ShiftCache {
+    key: (String, String),
+    fetched_at: DateTime<Utc>,
+    shifts: Vec<Shift>,
+}
+
+fn shift_cache() -> &'static Mutex<Option<ShiftCache>> {
+    static CACHE: OnceLock<Mutex<Option<ShiftCache>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Every period in a timeline response whose participant is `account_id`.
+/// Periods are found by walking for `periods` arrays, because their nesting
+/// under rotations has varied; each is matched the same way
+/// [`response_mentions`] matches, so the participant key does not matter.
+pub fn parse_shifts(body: &str, account_id: &str) -> Vec<Shift> {
+    let needle = account_id.trim();
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    fn collect<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a serde_json::Value>) {
+        match v {
+            serde_json::Value::Object(o) => {
+                if let Some(serde_json::Value::Array(a)) = o.get("periods") {
+                    out.extend(a.iter());
+                }
+                o.values().for_each(|x| collect(x, out));
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|x| collect(x, out)),
+            _ => {}
+        }
+    }
+    fn date(p: &serde_json::Value, key: &str) -> Option<DateTime<Utc>> {
+        let s = p.get(key)?.as_str()?;
+        DateTime::parse_from_rfc3339(s).ok().map(|d| d.with_timezone(&Utc))
+    }
+    let mut periods = Vec::new();
+    collect(&root, &mut periods);
+    let mut shifts: Vec<Shift> = periods
+        .into_iter()
+        .filter(|p| value_mentions(p, needle))
+        .filter_map(|p| {
+            Some(Shift { start: date(p, "startDate")?, end: date(p, "endDate")? })
+        })
+        .collect();
+    shifts.sort_by_key(|s| (s.start, s.end));
+    shifts.dedup();
+    shifts
+}
+
+/// The shift containing `now`, if any. Where shifts overlap (back-to-back
+/// periods, an override on top) the latest end wins, so "until" is honest.
+pub fn current_shift(shifts: &[Shift], now: DateTime<Utc>) -> Option<&Shift> {
+    shifts.iter().filter(|s| s.start <= now && now < s.end).max_by_key(|s| s.end)
+}
+
+fn cached_answer(key: &(String, String), now: DateTime<Utc>) -> Option<bool> {
+    let guard = shift_cache().lock().ok()?;
+    let c = guard.as_ref().filter(|c| &c.key == key)?;
+    Some(current_shift(&c.shifts, now).is_some())
+}
+
+/// When the current shift ends, from the cached schedule — `None` if not on
+/// call by the cache, or nothing is cached yet.
+pub fn on_call_until(schedule_id: &str, account_id: &str) -> Option<DateTime<Utc>> {
+    let key = (schedule_id.trim().to_string(), account_id.trim().to_string());
+    let guard = shift_cache().lock().ok()?;
+    let c = guard.as_ref().filter(|c| c.key == key)?;
+    current_shift(&c.shifts, Utc::now()).map(|s| s.end)
+}
+
+fn refresh_shifts_if_stale(auth: &AlertsAuth, key: &(String, String)) {
+    let stale = match shift_cache().lock() {
+        Ok(g) => match g.as_ref() {
+            Some(c) => {
+                let now = Utc::now();
+                &c.key != key || now - c.fetched_at >= refresh_interval(&c.shifts, now)
+            }
+            None => true,
+        },
+        Err(_) => return,
+    };
+    if !stale {
+        return;
+    }
+    // Same retries as the live check. A failure keeps the old cache: it is
+    // better to lean on a slightly old schedule than on nothing.
+    let fetched = with_retries(LOOKUP_ATTEMPTS, LOOKUP_BACKOFF, std::thread::sleep, || {
+        let body = crate::alerts::fetch_timeline(auth, &key.0, SHIFTS_MONTHS)?;
+        if serde_json::from_str::<serde_json::Value>(&body).is_err() {
+            return Err(AppError::Parse("on-call: timeline was not valid JSON".to_string()));
+        }
+        Ok(parse_shifts(&body, &key.1))
+    });
+    if let (Ok(shifts), Ok(mut g)) = (fetched, shift_cache().lock()) {
+        *g = Some(ShiftCache { key: key.clone(), fetched_at: Utc::now(), shifts });
+    }
 }
 
 /// Total tries for one lookup. A single failed GET used to be taken as "not
@@ -216,6 +364,52 @@ mod tests {
             || Err(transient()),
         );
         assert_eq!(*waits.borrow(), vec![1, 2]);
+    }
+
+    const TIMELINE: &str = r#"{"data":{"finalTimeline":{"rotations":[
+        {"id":"r1","periods":[
+          {"startDate":"2026-12-18T16:00:00Z","endDate":"2026-12-19T23:32:00Z","recipient":{"id":"557058:abc-123","type":"user"}},
+          {"startDate":"2026-12-19T23:32:00Z","endDate":"2026-12-21T07:00:00Z","recipient":{"id":"557058:abc-123","type":"user"}},
+          {"startDate":"2026-12-21T07:00:00Z","endDate":"2026-12-28T07:00:00Z","recipient":{"id":"557058:other","type":"user"}}]}]}}}"#;
+
+    fn at(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    #[test]
+    fn only_my_periods_are_read_from_the_timeline() {
+        let shifts = parse_shifts(TIMELINE, ME);
+        assert_eq!(shifts.len(), 2);
+        assert!(parse_shifts(TIMELINE, "nobody").is_empty());
+        assert!(parse_shifts("<html>", ME).is_empty());
+    }
+
+    #[test]
+    fn the_current_shift_gives_the_end_of_the_run() {
+        let shifts = parse_shifts(TIMELINE, ME);
+        let now = at("2026-12-19T12:00:00Z");
+        assert_eq!(current_shift(&shifts, now).unwrap().end, at("2026-12-19T23:32:00Z"));
+        // Between shifts and after the last one: not on call.
+        assert!(current_shift(&shifts, at("2026-12-21T08:00:00Z")).is_none());
+        assert!(current_shift(&shifts, at("2026-12-17T00:00:00Z")).is_none());
+        // The end is exclusive: at the boundary the next period takes over.
+        let boundary = at("2026-12-19T23:32:00Z");
+        assert_eq!(current_shift(&shifts, boundary).unwrap().end, at("2026-12-21T07:00:00Z"));
+    }
+
+    #[test]
+    fn refresh_is_every_two_hours_near_a_shift_and_daily_when_the_week_is_free() {
+        let shifts = parse_shifts(TIMELINE, ME);
+        let two = Duration::hours(2);
+        let day = Duration::hours(24);
+        // On call now.
+        assert_eq!(refresh_interval(&shifts, at("2026-12-19T12:00:00Z")), two);
+        // Off call, but a shift is under a week away (starts 12-18).
+        assert_eq!(refresh_interval(&shifts, at("2026-12-12T00:00:00Z")), two);
+        // Shifts all over, nothing in the coming 7 days.
+        assert_eq!(refresh_interval(&shifts, at("2026-12-21T08:00:00Z")), day);
+        // No shifts cached at all.
+        assert_eq!(refresh_interval(&[], at("2026-12-19T12:00:00Z")), day);
     }
 
     #[test]
