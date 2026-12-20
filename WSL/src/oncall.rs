@@ -50,8 +50,70 @@ pub fn is_on_call(auth: &AlertsAuth, schedule_id: &str, account_id: &str) -> Res
                 .to_string(),
         ));
     }
-    let body = crate::alerts::fetch_on_calls(auth, schedule_id.trim())?;
-    Ok(response_mentions(&body, account_id))
+    with_retries(LOOKUP_ATTEMPTS, LOOKUP_BACKOFF, std::thread::sleep, || {
+        let body = crate::alerts::fetch_on_calls(auth, schedule_id.trim())?;
+        // A body that is not JSON (a gateway's HTML error page that still
+        // came back 200, say) is a failed lookup, not "nobody is on call".
+        // `response_mentions` alone would report it as `false`.
+        if serde_json::from_str::<serde_json::Value>(&body).is_err() {
+            return Err(AppError::Parse(
+                "on-call: response was not valid JSON".to_string(),
+            ));
+        }
+        Ok(response_mentions(&body, account_id))
+    })
+}
+
+/// Total tries for one lookup. A single failed GET used to be taken as "not
+/// on call", which on a real on-call shift meant no acknowledge and the
+/// quieter off-call handling.
+const LOOKUP_ATTEMPTS: u32 = 4;
+
+/// Wait before the 2nd try; doubled before each one after that (1s, 2s, 4s —
+/// about 7s of waiting in all, enough to ride out a brief Jira blip).
+const LOOKUP_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether another try could change the answer. Bad configuration and
+/// credential/permission/not-found rejections will fail identically, so
+/// retrying them only delays the alert path.
+fn is_retryable(e: &AppError) -> bool {
+    match e {
+        AppError::InvalidArgument(_) | AppError::NotFound(_) => false,
+        AppError::CommandFailed { stderr, .. } => {
+            !(stderr.contains("error: 400")
+                || stderr.contains("error: 401")
+                || stderr.contains("error: 403")
+                || stderr.contains("error: 404"))
+        }
+        // Network trouble, a curl that would not spawn, a garbled body.
+        AppError::Io(_) | AppError::Parse(_) => true,
+    }
+}
+
+/// Run `op` up to `attempts` times, sleeping `backoff`, then twice that, and
+/// so on between tries. Returns the first success, or the last error — or
+/// the first non-retryable one straight away. `sleep` is injected so the
+/// tests do not wait.
+fn with_retries<T>(
+    attempts: u32,
+    backoff: std::time::Duration,
+    sleep: impl Fn(std::time::Duration),
+    mut op: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    let attempts = attempts.max(1);
+    let mut delay = backoff;
+    let mut tries = 1;
+    loop {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(e) if tries >= attempts || !is_retryable(&e) => return Err(e),
+            Err(_) => {
+                sleep(delay);
+                delay *= 2;
+                tries += 1;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -97,6 +159,63 @@ mod tests {
     #[test]
     fn an_unparseable_body_is_not_a_match() {
         assert!(!response_mentions("<html>403 Forbidden</html>", ME));
+    }
+
+    fn transient() -> AppError {
+        AppError::CommandFailed {
+            program: "curl".into(),
+            args: vec![],
+            stderr: "curl: (22) The requested URL returned error: 503".into(),
+        }
+    }
+
+    #[test]
+    fn a_transient_failure_is_retried_until_it_succeeds() {
+        let calls = std::cell::Cell::new(0);
+        let r = with_retries(3, std::time::Duration::ZERO, |_| {}, || {
+            calls.set(calls.get() + 1);
+            if calls.get() < 3 { Err(transient()) } else { Ok(true) }
+        });
+        assert!(r.unwrap());
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn it_gives_up_after_the_last_attempt_with_the_error() {
+        let calls = std::cell::Cell::new(0);
+        let r: Result<bool> = with_retries(3, std::time::Duration::ZERO, |_| {}, || {
+            calls.set(calls.get() + 1);
+            Err(transient())
+        });
+        assert!(r.is_err());
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn a_permission_error_is_not_retried() {
+        let calls = std::cell::Cell::new(0);
+        let r: Result<bool> = with_retries(3, std::time::Duration::ZERO, |_| {}, || {
+            calls.set(calls.get() + 1);
+            Err(AppError::CommandFailed {
+                program: "curl".into(),
+                args: vec![],
+                stderr: "curl: (22) The requested URL returned error: 403".into(),
+            })
+        });
+        assert!(r.is_err());
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn the_wait_doubles_between_tries() {
+        let waits = std::cell::RefCell::new(vec![]);
+        let _: Result<bool> = with_retries(
+            3,
+            std::time::Duration::from_secs(1),
+            |d| waits.borrow_mut().push(d.as_secs()),
+            || Err(transient()),
+        );
+        assert_eq!(*waits.borrow(), vec![1, 2]);
     }
 
     #[test]
